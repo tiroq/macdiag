@@ -1,7 +1,6 @@
 package store_test
 
 import (
-"os"
 "path/filepath"
 "testing"
 
@@ -65,8 +64,9 @@ if len(sessions) != 0 {
 t.Errorf("expected 0 sessions, got %d", len(sessions))
 }
 
-// NewSession creates directory and meta
-from_store_meta := store.GenerateSessionID()
-_ = from_store_meta
-_ = os.MkdirAll(dir, 0755)
+// GenerateSessionID returns a non-empty string
+sessionID := store.GenerateSessionID()
+if sessionID == "" {
+	t.Error("expected non-empty session ID")
+}
 }
