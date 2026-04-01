@@ -1,0 +1,2 @@
+System-wide memory pressure:            55%
+Memory pressure is at warning level

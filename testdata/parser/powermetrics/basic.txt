@@ -1,0 +1,8 @@
+**** Processor usage ****
+Package power: 8.50 W
+CPU Power: 4.20 W
+GPU Power: 1.30 W
+
+**** Thermal pressure ****
+CPU die temperature: 65.30 C
+GPU die temperature: 58.10 C

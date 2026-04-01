@@ -1,0 +1,5 @@
+USER        PID   %CPU %MEM      VSZ    RSS   TT  STAT STARTED      TIME COMMAND
+root          1    0.0  0.1  4342260   9212   ??  Ss   Mon01AM   0:13.92 /sbin/launchd
+_www      12345   45.2  3.2  4587600 524288   ??  S    10:00AM   1:23.45 /usr/lib/WebContent
+root         86   12.1  0.9  4342260 147456   ??  S    Mon01AM   0:45.23 /usr/libexec/mds_stores
+_spotlight  200    5.0  0.5  4342260  81920   ??  S    Mon01AM   0:12.34 /usr/bin/mdworker_shared -s mdworker

@@ -1,0 +1,15 @@
+Processes: 387 total, 3 running, 384 sleeping, 1647 threads
+Load Avg: 1.23, 2.45, 3.01
+CPU usage: 5.33% user, 7.66% sys, 87.0% idle
+SharedLibs: 482M resident, 83M data, 25M linkedit.
+MemRegions: 103748 total, 2034M resident, 168M private, 2098M shared.
+PhysMem: 16G used (2068M wired), 0B unused.
+VM: 270T vsize, 3766M framework vsize, 0(0) swapins, 0(0) swapouts.
+Networks: packets: 1233622/1369M in, 1210040/374M out.
+Disks: 3726289/158G read, 2087773/88G written.
+
+PID    COMMAND          CPU%   MEM    STATE    PPID   USER
+12345  WebContent       45.2%  512M   sleeping 1      _www
+1      launchd          0.0%   5M     sleeping 0      root
+86     mds_stores       12.1%  150M   sleeping 1      root
+500    kernel_task      8.5%   1G     running  0      root
