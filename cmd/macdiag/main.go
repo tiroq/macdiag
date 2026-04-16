@@ -1,15 +1,15 @@
 package main
 
 import (
-"fmt"
-"os"
+	"fmt"
+	"os"
 
-"github.com/tiroq/macdiag/internal/cli"
+	"github.com/tiroq/macdiag/internal/cli"
 )
 
 func main() {
-if err := cli.Execute(); err != nil {
-fmt.Fprintln(os.Stderr, err)
-os.Exit(1)
-}
+	if err := cli.Execute(); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
 }
