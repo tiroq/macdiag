@@ -1,0 +1,2 @@
+System-wide memory pressure:             0%
+Memory pressure is at normal level
