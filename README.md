@@ -1,1 +1,198 @@
 # macdiag
+
+macdiag is a macOS-focused diagnostic CLI and terminal UI for investigating common performance problems such as memory pressure, disk exhaustion, heavy CPU consumers, Spotlight indexing, thermal limits, and battery-related issues.
+
+It collects native system metrics, evaluates them against built-in rules, and presents the results either as a live terminal dashboard, a one-shot snapshot, or an exported session report.
+
+## Why This Exists
+
+When a Mac feels slow, the signal is usually spread across several tools: `top`, `vm_stat`, `iostat`, `pmset`, `ps`, `df`, and others. macdiag pulls those signals together into one workflow so you can:
+
+- inspect the machine live in a terminal UI
+- grab a single diagnostic snapshot
+- record a session over time for later review
+- export a shareable report in Markdown or JSON
+
+## Current Capabilities
+
+macdiag currently provides four user-facing workflows:
+
+- `live`: real-time terminal UI with rolling system status and findings
+- `snapshot`: one sample with a human-readable summary or JSON output
+- `record`: time-bounded sampling session written to disk and summarized on completion
+- `export`: render a recorded session as Markdown or JSON
+
+The built-in analyzer currently detects:
+
+- elevated or critical memory pressure
+- low or critically low free disk space
+- Spotlight indexing using excessive CPU
+- a single process consuming unusually high CPU
+- thermal throttling or very high CPU temperature
+- unusually high disk I/O throughput
+- low battery or heavily worn battery
+
+## Requirements
+
+- macOS
+- Go 1.24+
+- Standard macOS command-line utilities available on the host, including `top`, `ps`, `vm_stat`, `df`, `iostat`, `pmset`, `mdutil`, `sysctl`, `sw_vers`, and `system_profiler`
+
+Notes:
+
+- Some collectors are best-effort. If a command is unavailable or blocked, macdiag still returns partial results where possible.
+- Thermal metrics may be more limited on some machines depending on what the underlying system commands expose.
+
+## Build
+
+```bash
+make build
+```
+
+The compiled binary is written to `bin/macdiag`.
+
+You can also run it directly with Go:
+
+```bash
+go run ./cmd/macdiag --help
+```
+
+## Quick Start
+
+Show the available commands:
+
+```bash
+./bin/macdiag --help
+```
+
+Start the live terminal monitor:
+
+```bash
+./bin/macdiag live
+```
+
+![live](assets/live.png)
+
+Use a custom refresh interval:
+
+```bash
+./bin/macdiag live --interval 1s
+```
+
+Take a one-time snapshot:
+
+```bash
+./bin/macdiag snapshot
+```
+
+Emit a machine-readable snapshot:
+
+```bash
+./bin/macdiag snapshot --json
+```
+
+Record a timed session and print a summary at the end:
+
+```bash
+./bin/macdiag record --duration 2m --interval 5s
+```
+
+Record and immediately export a Markdown report:
+
+```bash
+./bin/macdiag record --duration 2m --interval 5s --export session.md
+```
+
+Export the latest recorded session:
+
+```bash
+./bin/macdiag export
+```
+
+Export a specific session as JSON:
+
+```bash
+./bin/macdiag export --session 20260904-120000 --format json --output report.json
+```
+
+## Session Storage
+
+Recorded sessions are stored under:
+
+```text
+~/.macdiag/sessions
+```
+
+Each session gets its own directory containing:
+
+- `meta.json`: session metadata
+- `samples.jsonl`: newline-delimited raw samples collected during the run
+
+You can override the storage root with `--session-dir` on commands that work with recorded sessions.
+
+## Output Model
+
+macdiag gathers data from several sources in parallel and rolls the result into a single sample. That sample may include:
+
+- host identity and OS version
+- load average and top CPU processes
+- memory pressure and swap usage
+- root disk capacity and free space
+- disk I/O throughput
+- Spotlight and background indexing activity
+- power source, battery percentage, and cycle count
+- thermal hints and CPU temperature when available
+
+Recorded sessions are summarized into:
+
+- total sample count
+- peak system load
+- peak swap usage
+- peak CPU process
+- minimum free disk percentage
+- deduplicated findings with severity, confidence, evidence, and recommendations
+
+## Development
+
+Run the test suite:
+
+```bash
+make test
+```
+
+Run static checks:
+
+```bash
+make lint
+```
+
+## Potential Next Steps
+
+The current codebase already covers the core collection, rule evaluation, session recording, and export pipeline. The following features would be reasonable next additions:
+
+1. Configurable rule thresholds so teams can tune alert sensitivity for disk, CPU, memory, and battery conditions.
+2. Historical session comparison to answer questions like "what changed since yesterday" or "which session was worse".
+3. Additional diagnostic rules for network pressure, login items, runaway launch agents, and external disk bottlenecks.
+4. Session replay inside the TUI so recorded data can be inspected without exporting it first.
+5. Richer exports such as HTML reports, CSV summaries, or redacted support bundles.
+6. Optional continuous background capture with rotation for intermittent problems that are hard to reproduce on demand.
+7. Machine-readable exit codes for CI, fleet checks, or scripted health gates.
+8. Rule configuration files and named profiles such as developer workstation, laptop-on-battery, or build machine.
+9. Simple trend charts in the TUI for load, swap, disk usage, and battery drain over time.
+10. Privacy controls for redacting hostnames, usernames, and process names during export.
+
+## Project Shape
+
+- `cmd/macdiag`: main entry point
+- `internal/cli`: Cobra command definitions
+- `internal/collector`: native macOS metric collectors
+- `internal/parser`: parsers for command output
+- `internal/analyzer`: rule engine and session rollups
+- `internal/app`: workflow implementations for live, snapshot, record, and export
+- `internal/export`: Markdown and JSON report writers
+- `internal/store`: session persistence helpers
+- `internal/tui`: rendering helpers for terminal output
+
+## Status
+
+This project already has working collection, parsing, analysis, persistence, tests, and export primitives. The README roadmap above is intentionally separated from the implemented feature set so future work can be tracked without overstating what exists today.
