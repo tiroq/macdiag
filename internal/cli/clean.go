@@ -21,61 +21,107 @@ var (
 	cleanXcode      bool
 	cleanSystem     bool
 	cleanAnalyze    bool
+	cleanJSON       bool
 	cleanDryRun     bool
 	cleanYes        bool
 	cleanNoColor    bool
 )
+
+type cleanFlags struct {
+	Safe       bool
+	Dev        bool
+	Aggressive bool
+	All        bool
+	Docker     bool
+	Ollama     bool
+	Chrome     bool
+	Brew       bool
+	Xcode      bool
+	System     bool
+	Analyze    bool
+	JSON       bool
+	DryRun     bool
+	Yes        bool
+	NoColor    bool
+}
 
 var cleanCmd = &cobra.Command{
 	Use:   "clean",
 	Short: "Clean caches or analyze disk usage",
 	Long:  `Clean regenerable caches with safety levels, or run disk usage analysis without deleting files.`,
 	RunE: func(cmd *cobra.Command, args []string) error {
-		levels := 0
-		selectedLevel := ""
-		if cleanSafe {
-			levels++
-			selectedLevel = cleanup.LevelSafe
+		opts, err := resolveCleanOptions(cleanFlags{
+			Safe:       cleanSafe,
+			Dev:        cleanDev,
+			Aggressive: cleanAggressive,
+			All:        cleanAll,
+			Docker:     cleanDocker,
+			Ollama:     cleanOllama,
+			Chrome:     cleanChrome,
+			Brew:       cleanBrew,
+			Xcode:      cleanXcode,
+			System:     cleanSystem,
+			Analyze:    cleanAnalyze,
+			JSON:       cleanJSON,
+			DryRun:     cleanDryRun,
+			Yes:        cleanYes,
+			NoColor:    cleanNoColor,
+		})
+		if err != nil {
+			return err
 		}
-		if cleanDev {
-			levels++
-			selectedLevel = cleanup.LevelDev
-		}
-		if cleanAggressive || cleanAll {
-			levels++
-			selectedLevel = cleanup.LevelAggressive
-		}
-		if levels > 1 {
-			return fmt.Errorf("cannot specify multiple cleanup levels")
-		}
-		if selectedLevel == "" {
-			selectedLevel = cleanup.LevelSafe
-		}
-
-		hasLevel := cleanSafe || cleanDev || cleanAggressive || cleanAll
-		hasComponent := cleanDocker || cleanOllama || cleanChrome || cleanBrew || cleanXcode || cleanSystem
-
-		opts := cleanup.Options{
-			Level:        selectedLevel,
-			DryRun:       cleanDryRun,
-			SkipConfirm:  cleanYes,
-			AnalyzeOnly:  cleanAnalyze,
-			NoColor:      cleanNoColor,
-			Output:       os.Stdout,
-			Stderr:       os.Stderr,
-			Input:        os.Stdin,
-			DoDocker:     cleanDocker,
-			DoOllama:     cleanOllama,
-			DoChrome:     cleanChrome,
-			DoHomebrew:   cleanBrew,
-			DoXcode:      cleanXcode,
-			DoSystem:     cleanSystem,
-			DoDevCaches:  true,
-			HasLevel:     hasLevel,
-			HasComponent: hasComponent,
-		}
+		opts.Output = os.Stdout
+		opts.Stderr = os.Stderr
+		opts.Input = os.Stdin
 		return cleanup.Run(context.Background(), opts)
 	},
+}
+
+func resolveCleanOptions(f cleanFlags) (cleanup.Options, error) {
+	levels := 0
+	selectedLevel := ""
+	if f.Safe {
+		levels++
+		selectedLevel = cleanup.LevelSafe
+	}
+	if f.Dev {
+		levels++
+		selectedLevel = cleanup.LevelDev
+	}
+	if f.Aggressive || f.All {
+		levels++
+		selectedLevel = cleanup.LevelAggressive
+	}
+	if levels > 1 {
+		return cleanup.Options{}, fmt.Errorf("cannot specify multiple cleanup levels")
+	}
+	if selectedLevel == "" {
+		selectedLevel = cleanup.LevelSafe
+	}
+	if f.JSON && !f.Analyze {
+		return cleanup.Options{}, fmt.Errorf("--json requires --analyze")
+	}
+
+	hasLevel := f.Safe || f.Dev || f.Aggressive || f.All
+	hasComponent := f.Docker || f.Ollama || f.Chrome || f.Brew || f.Xcode || f.System
+
+	return cleanup.Options{
+		Level:        selectedLevel,
+		DryRun:       f.DryRun,
+		SkipConfirm:  f.Yes,
+		AnalyzeOnly:  f.Analyze,
+		AnalyzeJSON:  f.JSON,
+		NoColor:      f.NoColor,
+		DoDocker:     f.Docker,
+		DoOllama:     f.Ollama,
+		DoChrome:     f.Chrome,
+		DoHomebrew:   f.Brew,
+		DoXcode:      f.Xcode,
+		DoSystem:     f.System,
+		DoDevCaches:  true,
+		HasLevel:     hasLevel,
+		HasComponent: hasComponent,
+	}, nil
 }
 
 func init() {
@@ -94,6 +140,7 @@ func init() {
 	cleanCmd.Flags().BoolVar(&cleanSystem, "system", false, "Clean macOS logs/trash only")
 
 	cleanCmd.Flags().BoolVar(&cleanAnalyze, "analyze", false, "Analyze disk usage only (no deletion)")
+	cleanCmd.Flags().BoolVar(&cleanJSON, "json", false, "Output JSON (requires --analyze)")
 	cleanCmd.Flags().BoolVar(&cleanDryRun, "dry-run", false, "Show what would be deleted")
 	cleanCmd.Flags().BoolVar(&cleanYes, "yes", false, "Skip aggressive confirmation")
 	cleanCmd.Flags().BoolVar(&cleanNoColor, "no-color", false, "Disable colored output")
