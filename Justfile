@@ -78,6 +78,12 @@ export *ARGS="":
     @printf '%b[export]%b Exporting session...\n' "{{yellow}}" "{{reset}}"
     ./{{BUILD_DIR}}/{{BINARY}} export {{ARGS}}
 
+# Build the binary and install it into the system PATH.
+install:
+    @just build
+    @printf '%b[install]%b Installing macdiag to the system PATH...\n' "{{yellow}}" "{{reset}}"
+    ./{{BUILD_DIR}}/{{BINARY}} install
+
 # Remove generated build artifacts.
 clean:
     @printf '%b[clean]%b Cleaning build artifacts...\n' "{{yellow}}" "{{reset}}"
