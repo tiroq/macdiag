@@ -15,13 +15,14 @@ When a Mac feels slow, the signal is usually spread across several tools: `top`,
 
 ## Current Capabilities
 
-macdiag currently provides five user-facing workflows:
+macdiag currently provides six user-facing workflows:
 
 - `live`: real-time terminal UI with rolling system status and findings
 - `snapshot`: one sample with a human-readable summary or JSON output
 - `record`: time-bounded sampling session written to disk and summarized on completion
 - `export`: render a recorded session as Markdown or JSON
 - `clean`: cleanup and disk-space analysis workflows for developer machines
+- `analyze`: alias for disk-space analysis mode without deletion
 
 The built-in analyzer currently detects:
 
@@ -114,11 +115,30 @@ Export a specific session as JSON:
 
 ```bash
 ./bin/macdiag export --session 20260904-120000 --format json --output report.json
+```
 
 Analyze disk usage without deleting files:
 
 ```bash
 ./bin/macdiag clean --analyze
+```
+
+Analyze disk usage as JSON:
+
+```bash
+./bin/macdiag clean --analyze --json
+```
+
+Use the dedicated analyze alias:
+
+```bash
+./bin/macdiag analyze
+```
+
+Use the dedicated analyze alias with JSON:
+
+```bash
+./bin/macdiag analyze --json
 ```
 
 Run safe cleanup (default behavior):
@@ -137,7 +157,6 @@ Preview cleanup actions only:
 
 ```bash
 ./bin/macdiag clean --docker --dry-run
-```
 ```
 
 ## Session Storage
