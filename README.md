@@ -53,6 +53,14 @@ make build
 
 The compiled binary is written to `bin/macdiag`.
 
+To build and install it globally so you can call it directly as `macdiag`:
+
+```bash
+just install
+```
+
+This runs the build step and copies the binary into the standard macOS CLI path for your architecture (`/opt/homebrew/bin` on Apple Silicon, `/usr/local/bin` on Intel). If your system requires elevated permissions for that directory, run it with `sudo`.
+
 You can also run it directly with Go:
 
 ```bash
@@ -62,6 +70,12 @@ go run ./cmd/macdiag --help
 ## Quick Start
 
 Show the available commands:
+
+```bash
+macdiag --help
+```
+
+If you installed it globally from the repo, you can also run the built binary directly:
 
 ```bash
 ./bin/macdiag --help
