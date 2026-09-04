@@ -3,6 +3,7 @@ package cleanup
 import (
 	"bufio"
 	"context"
+	"encoding/json"
 	"fmt"
 	"io"
 	"os"
@@ -11,6 +12,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/tiroq/macdiag/internal/runner"
 )
@@ -27,6 +29,7 @@ type Options struct {
 	DryRun       bool
 	SkipConfirm  bool
 	AnalyzeOnly  bool
+	AnalyzeJSON  bool
 	NoColor      bool
 	Output       io.Writer
 	Input        io.Reader
@@ -62,6 +65,8 @@ type app struct {
 
 // Run executes cleanup or analysis based on options.
 func Run(ctx context.Context, opts Options) error {
+	opts = normalizeOptions(opts)
+
 	if opts.Output == nil {
 		opts.Output = os.Stdout
 	}
@@ -71,38 +76,15 @@ func Run(ctx context.Context, opts Options) error {
 	if opts.Input == nil {
 		opts.Input = os.Stdin
 	}
-	if opts.Level == "" {
-		opts.Level = LevelSafe
-	}
-	if opts.DoDevCaches == false {
-		opts.DoDevCaches = true
-	}
-
-	if !opts.HasLevel && !opts.HasComponent && !opts.AnalyzeOnly {
-		opts.Level = LevelSafe
-		opts.DoDocker = true
-		opts.DoOllama = true
-		opts.DoHomebrew = true
-		opts.DoChrome = true
-		opts.DoXcode = true
-		opts.DoSystem = true
-	}
-
-	if opts.HasLevel && !opts.HasComponent {
-		opts.DoDocker = true
-		opts.DoOllama = true
-		opts.DoHomebrew = true
-		opts.DoChrome = true
-		opts.DoXcode = true
-		opts.DoSystem = true
-	}
-
 	a := &app{opts: opts, r: runner.New()}
 	a.initColors()
 
 	if opts.AnalyzeOnly {
+		if opts.AnalyzeJSON {
+			return a.analyzeDiskJSON(ctx)
+		}
 		a.section("Disk Usage Analysis")
-		a.analyzeDisk(ctx)
+		a.analyzeDiskText(ctx)
 		return nil
 	}
 
@@ -564,7 +546,7 @@ func (a *app) cleanupSystem(ctx context.Context) {
 	a.logSuccess("System cleanup complete")
 }
 
-func (a *app) analyzeDisk(ctx context.Context) {
+func (a *app) analyzeDiskText(ctx context.Context) {
 	a.printf("\nData volume:\n")
 	a.printCommand(ctx, "sh", "-c", "df -h /System/Volumes/Data | tail -1")
 
@@ -611,6 +593,109 @@ func (a *app) analyzeDisk(ctx context.Context) {
 	if _, err := os.Stat(copilotPath); err == nil {
 		a.printCommand(ctx, "du", "-sh", copilotPath)
 	}
+}
+
+type analyzeReport struct {
+	GeneratedAt               string   `json:"generatedAt"`
+	DataVolume                string   `json:"dataVolume"`
+	TopHomeDirectories        []string `json:"topHomeDirectories"`
+	LargestLibraryDirectories []string `json:"largestLibraryDirectories"`
+	AppSupportDirectories     []string `json:"appSupportDirectories"`
+	CacheDirectories          []string `json:"cacheDirectories"`
+	LargeFiles                []string `json:"largeFiles"`
+	LargeAIModelFiles         []string `json:"largeAiModelFiles"`
+	DockerUsage               []string `json:"dockerUsage,omitempty"`
+	OllamaModels              []string `json:"ollamaModels,omitempty"`
+	PlatformIO                string   `json:"platformio"`
+	CopilotCache              string   `json:"copilotCache,omitempty"`
+}
+
+func (a *app) analyzeDiskJSON(ctx context.Context) error {
+	report := analyzeReport{
+		GeneratedAt:               time.Now().Format(time.RFC3339),
+		DataVolume:                a.runCommandCapture(ctx, "sh", "-c", "df -h /System/Volumes/Data | tail -1"),
+		TopHomeDirectories:        a.commandLines(ctx, "sh", "-c", `du -hd 1 "$HOME" 2>/dev/null | sort -hr | head -15`),
+		LargestLibraryDirectories: a.commandLines(ctx, "sh", "-c", `du -hd 2 "$HOME/Library" 2>/dev/null | sort -hr | head -10`),
+		AppSupportDirectories:     a.commandLines(ctx, "sh", "-c", `du -hd 1 "$HOME/Library/Application Support" 2>/dev/null | sort -hr | head -10`),
+		CacheDirectories:          a.commandLines(ctx, "sh", "-c", `du -hd 1 "$HOME/Library/Caches" 2>/dev/null | sort -hr | head -10`),
+		LargeFiles:                a.commandLines(ctx, "sh", "-c", `find "$HOME" -maxdepth 3 -size +1G -type f 2>/dev/null | head -20 | while read -r file; do ls -lh "$file" | awk '{print $5, $9}'; done`),
+		LargeAIModelFiles:         a.commandLines(ctx, "sh", "-c", `find "$HOME" -maxdepth 3 \( -name "*.gguf" -o -name "*.safetensors" \) -size +500M 2>/dev/null | head -20 | while read -r file; do ls -lh "$file" | awk '{print $5, $9}'; done`),
+		PlatformIO:                "(not installed)",
+	}
+
+	if commandExists("docker") {
+		if _, err := a.r.Run(ctx, "docker", "info"); err == nil {
+			report.DockerUsage = a.commandLines(ctx, "docker", "system", "df")
+		}
+	}
+
+	if commandExists("ollama") {
+		report.OllamaModels = a.commandLines(ctx, "ollama", "list")
+	}
+
+	platformioPath := filepath.Join(os.Getenv("HOME"), ".platformio")
+	if _, err := os.Stat(platformioPath); err == nil {
+		v := a.runCommandCapture(ctx, "du", "-sh", platformioPath)
+		if v != "" {
+			report.PlatformIO = v
+		}
+	}
+
+	copilotPath := filepath.Join(os.Getenv("HOME"), ".copilot")
+	if _, err := os.Stat(copilotPath); err == nil {
+		report.CopilotCache = a.runCommandCapture(ctx, "du", "-sh", copilotPath)
+	}
+
+	enc := json.NewEncoder(a.opts.Output)
+	enc.SetIndent("", "  ")
+	return enc.Encode(report)
+}
+
+func (a *app) commandLines(ctx context.Context, name string, args ...string) []string {
+	out := a.runCommandCapture(ctx, name, args...)
+	if out == "" {
+		return nil
+	}
+	raw := strings.Split(out, "\n")
+	lines := make([]string, 0, len(raw))
+	for _, line := range raw {
+		line = strings.TrimSpace(line)
+		if line == "" {
+			continue
+		}
+		lines = append(lines, line)
+	}
+	return lines
+}
+
+func normalizeOptions(opts Options) Options {
+	if opts.Level == "" {
+		opts.Level = LevelSafe
+	}
+	if !opts.DoDevCaches {
+		opts.DoDevCaches = true
+	}
+
+	if !opts.HasLevel && !opts.HasComponent && !opts.AnalyzeOnly {
+		opts.Level = LevelSafe
+		opts.DoDocker = true
+		opts.DoOllama = true
+		opts.DoHomebrew = true
+		opts.DoChrome = true
+		opts.DoXcode = true
+		opts.DoSystem = true
+	}
+
+	if opts.HasLevel && !opts.HasComponent {
+		opts.DoDocker = true
+		opts.DoOllama = true
+		opts.DoHomebrew = true
+		opts.DoChrome = true
+		opts.DoXcode = true
+		opts.DoSystem = true
+	}
+
+	return opts
 }
 
 func (a *app) printSummary(ctx context.Context) {
