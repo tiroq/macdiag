@@ -418,6 +418,14 @@ func (a *app) cleanupChrome(ctx context.Context) {
 		if _, err := a.r.Run(ctx, "pgrep", "-x", "Google Chrome"); err == nil {
 			a.logInfo("Quitting Chrome...")
 			a.runCommand(ctx, "osascript", "-e", `quit app "Google Chrome"`)
+			if !a.opts.DryRun {
+				for tries := 0; tries < 3; tries++ {
+					if _, err := a.r.Run(ctx, "pgrep", "-x", "Google Chrome"); err != nil {
+						break
+					}
+					time.Sleep(time.Second)
+				}
+			}
 		}
 	}
 	a.logInfo("Removing safe caches...")
@@ -476,6 +484,7 @@ func (a *app) cleanupDevCaches(ctx context.Context) {
 	a.removePath(filepath.Join(os.Getenv("HOME"), ".cache/uv"))
 
 	a.logInfo("npm caches...")
+	a.checkAndFixNpmOwnership(ctx)
 	if commandExists("npm") {
 		a.runCommand(ctx, "npm", "cache", "clean", "--force")
 	}
@@ -530,6 +539,41 @@ func (a *app) cleanupDevCaches(ctx context.Context) {
 		a.removePath(filepath.Join(os.Getenv("HOME"), ".cache/pre-commit"))
 	}
 	a.logSuccess("Developer caches cleanup complete")
+}
+
+func (a *app) checkAndFixNpmOwnership(ctx context.Context) {
+	npmDir := filepath.Join(os.Getenv("HOME"), ".npm")
+	if _, err := os.Stat(npmDir); err != nil {
+		return
+	}
+
+	uid := os.Getuid()
+	gid := os.Getgid()
+	findCmd := fmt.Sprintf("find %q ! -uid %d 2>/dev/null | head -1", npmDir, uid)
+	badFile := a.runCommandCapture(ctx, "sh", "-c", findCmd)
+	if badFile == "" {
+		return
+	}
+
+	a.logWarn("npm cache has files not owned by you (may be root-owned)")
+	a.logInfo("Example file: %s", badFile)
+
+	if !isTerminal(a.opts.Input) {
+		return
+	}
+
+	a.logInfo("Attempting to fix npm ownership in %s...", npmDir)
+	if a.opts.DryRun {
+		a.logInfo("(dry-run) chown -R %d:%d %q", uid, gid, npmDir)
+		return
+	}
+
+	owner := fmt.Sprintf("%d:%d", uid, gid)
+	if _, err := a.r.Run(ctx, "chown", "-R", owner, npmDir); err != nil {
+		a.logError("Could not fix npm ownership (may need Full Disk Access)")
+		return
+	}
+	a.logSuccess("npm ownership fixed")
 }
 
 func (a *app) cleanupHuggingFaceCache() {

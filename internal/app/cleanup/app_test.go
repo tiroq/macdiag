@@ -1,9 +1,12 @@
 package cleanup
 
 import (
+	"bytes"
+	"context"
 	"io"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -99,6 +102,81 @@ func TestCleanupHuggingFaceCacheRemovesAllWhenNoHandyModels(t *testing.T) {
 	if _, err := os.Stat(hfDir); !os.IsNotExist(err) {
 		t.Fatalf("expected huggingface cache to be removed when no handy models exist, err=%v", err)
 	}
+}
+
+func TestCheckAndFixNpmOwnershipWarnsInNonInteractiveMode(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+
+	npmDir := filepath.Join(home, ".npm")
+	mustMkdirAll(t, filepath.Join(npmDir, "_cacache"))
+
+	stdout := &bytes.Buffer{}
+	stderr := &bytes.Buffer{}
+	r := &testRunner{shellOutput: filepath.Join(npmDir, "_cacache", "index-v5") + "\n"}
+	a := &app{
+		opts: Options{Output: stdout, Stderr: stderr, Input: strings.NewReader("")},
+		r:    r,
+	}
+
+	a.checkAndFixNpmOwnership(context.Background())
+
+	if !strings.Contains(stdout.String(), "npm cache has files not owned by you") {
+		t.Fatalf("expected ownership warning, got %q", stdout.String())
+	}
+	if r.called("chown") {
+		t.Fatalf("did not expect chown in non-interactive mode")
+	}
+}
+
+func TestCheckAndFixNpmOwnershipNoopWhenAllOwned(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+
+	npmDir := filepath.Join(home, ".npm")
+	mustMkdirAll(t, filepath.Join(npmDir, "_cacache"))
+
+	stdout := &bytes.Buffer{}
+	stderr := &bytes.Buffer{}
+	r := &testRunner{}
+	a := &app{
+		opts: Options{Output: stdout, Stderr: stderr, Input: strings.NewReader("")},
+		r:    r,
+	}
+
+	a.checkAndFixNpmOwnership(context.Background())
+
+	if strings.Contains(stdout.String(), "not owned by you") {
+		t.Fatalf("did not expect ownership warning, got %q", stdout.String())
+	}
+	if r.called("chown") {
+		t.Fatalf("did not expect chown when no mismatched ownership was detected")
+	}
+}
+
+type testRunner struct {
+	commands    []string
+	shellOutput string
+}
+
+func (r *testRunner) Run(_ context.Context, name string, args ...string) ([]byte, error) {
+	r.commands = append(r.commands, name+" "+strings.Join(args, " "))
+
+	if name == "sh" && len(args) >= 2 && args[0] == "-c" && strings.Contains(args[1], "find ") && strings.Contains(args[1], " ! -uid ") {
+		return []byte(r.shellOutput), nil
+	}
+
+	return nil, nil
+}
+
+func (r *testRunner) called(name string) bool {
+	prefix := name + " "
+	for _, cmd := range r.commands {
+		if strings.HasPrefix(cmd, prefix) {
+			return true
+		}
+	}
+	return false
 }
 
 func mustMkdirAll(t *testing.T, dir string) {
