@@ -521,7 +521,7 @@ func (a *app) cleanupDevCaches(ctx context.Context) {
 	}
 
 	a.logInfo("AI/ML framework caches...")
-	a.removePath(filepath.Join(os.Getenv("HOME"), ".cache/huggingface"))
+	a.cleanupHuggingFaceCache()
 	a.removePath(filepath.Join(os.Getenv("HOME"), ".cache/torch"))
 	a.removePath(filepath.Join(os.Getenv("HOME"), ".cache/transformers"))
 
@@ -530,6 +530,49 @@ func (a *app) cleanupDevCaches(ctx context.Context) {
 		a.removePath(filepath.Join(os.Getenv("HOME"), ".cache/pre-commit"))
 	}
 	a.logSuccess("Developer caches cleanup complete")
+}
+
+func (a *app) cleanupHuggingFaceCache() {
+	hfDir := filepath.Join(os.Getenv("HOME"), ".cache/huggingface")
+	hubDir := filepath.Join(hfDir, "hub")
+
+	if _, err := os.Stat(hfDir); err != nil {
+		return
+	}
+
+	hubEntries, err := os.ReadDir(hubDir)
+	if err != nil {
+		// Keep cache untouched when hub layout cannot be inspected.
+		a.logWarn("Could not inspect HuggingFace hub cache; leaving it untouched")
+		return
+	}
+
+	preservedHandyModel := false
+	for _, entry := range hubEntries {
+		name := entry.Name()
+		if strings.HasPrefix(name, "models--handy") {
+			preservedHandyModel = true
+			a.logInfo("Preserving Handy HuggingFace model cache: %s", filepath.Join(hubDir, name))
+			continue
+		}
+		a.removePath(filepath.Join(hubDir, name))
+	}
+
+	if !preservedHandyModel {
+		a.removePath(hfDir)
+		return
+	}
+
+	topEntries, err := os.ReadDir(hfDir)
+	if err != nil {
+		return
+	}
+	for _, entry := range topEntries {
+		if entry.Name() == "hub" {
+			continue
+		}
+		a.removePath(filepath.Join(hfDir, entry.Name()))
+	}
 }
 
 func (a *app) cleanupSystem(ctx context.Context) {
