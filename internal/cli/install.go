@@ -21,7 +21,21 @@ var installCmd = &cobra.Command{
 
 		targetDir := installTargetForArch(runtime.GOARCH)
 		if err := os.MkdirAll(targetDir, 0o755); err != nil {
-			return fmt.Errorf("create install directory %s: %w", targetDir, err)
+			// If we lack permissions to create the system directory, fall back to ~/bin
+			if os.IsPermission(err) {
+				home, herr := os.UserHomeDir()
+				if herr != nil {
+					return fmt.Errorf("create install directory %s: %w", targetDir, err)
+				}
+				fallback := filepath.Join(home, "bin")
+				if merr := os.MkdirAll(fallback, 0o755); merr != nil {
+					return fmt.Errorf("create install directory %s: %v; fallback %s: %v", targetDir, err, fallback, merr)
+				}
+				fmt.Fprintf(cmd.OutOrStdout(), "Permission denied creating %s; falling back to %s\n", targetDir, fallback)
+				targetDir = fallback
+			} else {
+				return fmt.Errorf("create install directory %s: %w", targetDir, err)
+			}
 		}
 
 		target := filepath.Join(targetDir, "macdiag")
