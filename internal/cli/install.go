@@ -2,6 +2,7 @@ package cli
 
 import (
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -20,46 +21,18 @@ var installCmd = &cobra.Command{
 		}
 
 		targetDir := installTargetForArch(runtime.GOARCH)
-		if err := os.MkdirAll(targetDir, 0o755); err != nil {
-			// If we lack permissions to create the system directory, try /usr/local/bin
-			if os.IsPermission(err) {
-				tryAlt := "/usr/local/bin"
-				if targetDir != tryAlt {
-					if err2 := os.MkdirAll(tryAlt, 0o755); err2 == nil {
-						fmt.Fprintf(cmd.OutOrStdout(), "Permission denied creating %s; falling back to %s\n", targetDir, tryAlt)
-						targetDir = tryAlt
-					} else if os.IsPermission(err2) {
-						// Finally fall back to user's ~/bin
-						home, herr := os.UserHomeDir()
-						if herr != nil {
-							return fmt.Errorf("create install directory %s: %w", targetDir, err)
-						}
-						fallback := filepath.Join(home, "bin")
-						if merr := os.MkdirAll(fallback, 0o755); merr != nil {
-							return fmt.Errorf("create install directory %s: %v; tried %s: %v; fallback %s: %v", targetDir, err, tryAlt, err2, fallback, merr)
-						}
-						fmt.Fprintf(cmd.OutOrStdout(), "Permission denied creating %s and %s; falling back to %s\n", targetDir, tryAlt, fallback)
-						targetDir = fallback
-					} else {
-						return fmt.Errorf("create install directory %s: %v; fallback %s: %v", targetDir, err, tryAlt, err2)
-					}
-				} else {
-					// targetDir is already /usr/local/bin; fall back to ~/bin
-					home, herr := os.UserHomeDir()
-					if herr != nil {
-						return fmt.Errorf("create install directory %s: %w", targetDir, err)
-					}
-					fallback := filepath.Join(home, "bin")
-					if merr := os.MkdirAll(fallback, 0o755); merr != nil {
-						return fmt.Errorf("create install directory %s: %v; fallback %s: %v", targetDir, err, fallback, merr)
-					}
-					fmt.Fprintf(cmd.OutOrStdout(), "Permission denied creating %s; falling back to %s\n", targetDir, fallback)
-					targetDir = fallback
-				}
-			} else {
-				return fmt.Errorf("create install directory %s: %w", targetDir, err)
-			}
+		// try a list of candidate directories in order until one can be created
+		candidates := []string{targetDir, "/usr/local/bin"}
+		// finally try user's ~/bin
+		if home, herr := os.UserHomeDir(); herr == nil {
+			candidates = append(candidates, filepath.Join(home, "bin"))
 		}
+
+		created, err := createInstallDir(cmd.OutOrStdout(), candidates)
+		if err != nil {
+			return err
+		}
+		targetDir = created
 
 		target := filepath.Join(targetDir, "macdiag")
 		if err := installExecutable(src, target); err != nil {
@@ -100,6 +73,35 @@ func installExecutable(src, dest string) error {
 	}
 
 	return nil
+}
+
+// createInstallDir tries to create each path in order, writing informational
+// messages to out. It returns the path that was successfully created.
+func createInstallDir(out io.Writer, paths []string) (string, error) {
+	var firstErr error
+	for i, p := range paths {
+		if err := os.MkdirAll(p, 0o755); err != nil {
+			if firstErr == nil {
+				firstErr = fmt.Errorf("create install directory %s: %w", p, err)
+			}
+			// If permission denied, try next candidate; otherwise fail early
+			if os.IsPermission(err) {
+				// log and continue to next
+				if i+1 < len(paths) {
+					fmt.Fprintf(out, "Permission denied creating %s; trying %s\n", p, paths[i+1])
+					continue
+				}
+				// last candidate failed with permission error
+				return "", firstErr
+			}
+			return "", fmt.Errorf("create install directory %s: %w", p, err)
+		}
+		return p, nil
+	}
+	if firstErr != nil {
+		return "", firstErr
+	}
+	return "", fmt.Errorf("no install paths provided")
 }
 
 func init() {
