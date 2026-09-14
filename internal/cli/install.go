@@ -21,18 +21,41 @@ var installCmd = &cobra.Command{
 
 		targetDir := installTargetForArch(runtime.GOARCH)
 		if err := os.MkdirAll(targetDir, 0o755); err != nil {
-			// If we lack permissions to create the system directory, fall back to ~/bin
+			// If we lack permissions to create the system directory, try /usr/local/bin
 			if os.IsPermission(err) {
-				home, herr := os.UserHomeDir()
-				if herr != nil {
-					return fmt.Errorf("create install directory %s: %w", targetDir, err)
+				tryAlt := "/usr/local/bin"
+				if targetDir != tryAlt {
+					if err2 := os.MkdirAll(tryAlt, 0o755); err2 == nil {
+						fmt.Fprintf(cmd.OutOrStdout(), "Permission denied creating %s; falling back to %s\n", targetDir, tryAlt)
+						targetDir = tryAlt
+					} else if os.IsPermission(err2) {
+						// Finally fall back to user's ~/bin
+						home, herr := os.UserHomeDir()
+						if herr != nil {
+							return fmt.Errorf("create install directory %s: %w", targetDir, err)
+						}
+						fallback := filepath.Join(home, "bin")
+						if merr := os.MkdirAll(fallback, 0o755); merr != nil {
+							return fmt.Errorf("create install directory %s: %v; tried %s: %v; fallback %s: %v", targetDir, err, tryAlt, err2, fallback, merr)
+						}
+						fmt.Fprintf(cmd.OutOrStdout(), "Permission denied creating %s and %s; falling back to %s\n", targetDir, tryAlt, fallback)
+						targetDir = fallback
+					} else {
+						return fmt.Errorf("create install directory %s: %v; fallback %s: %v", targetDir, err, tryAlt, err2)
+					}
+				} else {
+					// targetDir is already /usr/local/bin; fall back to ~/bin
+					home, herr := os.UserHomeDir()
+					if herr != nil {
+						return fmt.Errorf("create install directory %s: %w", targetDir, err)
+					}
+					fallback := filepath.Join(home, "bin")
+					if merr := os.MkdirAll(fallback, 0o755); merr != nil {
+						return fmt.Errorf("create install directory %s: %v; fallback %s: %v", targetDir, err, fallback, merr)
+					}
+					fmt.Fprintf(cmd.OutOrStdout(), "Permission denied creating %s; falling back to %s\n", targetDir, fallback)
+					targetDir = fallback
 				}
-				fallback := filepath.Join(home, "bin")
-				if merr := os.MkdirAll(fallback, 0o755); merr != nil {
-					return fmt.Errorf("create install directory %s: %v; fallback %s: %v", targetDir, err, fallback, merr)
-				}
-				fmt.Fprintf(cmd.OutOrStdout(), "Permission denied creating %s; falling back to %s\n", targetDir, fallback)
-				targetDir = fallback
 			} else {
 				return fmt.Errorf("create install directory %s: %w", targetDir, err)
 			}
