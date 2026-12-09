@@ -1,0 +1,50 @@
+{
+  "Containers": [
+    {
+      "ContainerReference": "disk4",
+      "CapacityCeiling": 536870912,
+      "CapacityFree": 268435456,
+      "DesignatedPhysicalStore": "disk0s1",
+      "Volumes": [
+        {
+          "DeviceIdentifier": "disk4s1",
+          "Roles": ["Preboot"],
+          "CapacityInUse": 1048576,
+          "Name": "Preboot"
+        },
+        {
+          "DeviceIdentifier": "disk4s2",
+          "Roles": ["Recovery"],
+          "CapacityInUse": 2097152,
+          "Name": "Recovery"
+        }
+      ]
+    },
+    {
+      "ContainerReference": "disk5",
+      "CapacityCeiling": 245107195904,
+      "CapacityFree": 4294967296,
+      "DesignatedPhysicalStore": "disk0s2",
+      "Volumes": [
+        {
+          "DeviceIdentifier": "disk5s1",
+          "Roles": ["System"],
+          "CapacityInUse": 13743895347,
+          "Name": "Macintosh HD"
+        },
+        {
+          "DeviceIdentifier": "disk5s2",
+          "Roles": ["Data"],
+          "CapacityInUse": 180388626432,
+          "Name": "Data"
+        },
+        {
+          "DeviceIdentifier": "disk5s3",
+          "Roles": ["VM"],
+          "CapacityInUse": 1073741824,
+          "Name": "VM"
+        }
+      ]
+    }
+  ]
+}

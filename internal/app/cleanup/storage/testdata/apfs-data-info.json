@@ -1,0 +1,7 @@
+{
+  "APFSContainerReference": "disk5",
+  "VolumeName": "Data",
+  "MountPoint": "/System/Volumes/Data",
+  "CapacityInUse": 194132545779,
+  "FreeSpace": 4294967296
+}
