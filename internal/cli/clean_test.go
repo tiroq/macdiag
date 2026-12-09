@@ -15,10 +15,17 @@ var cleanBoolFlags = []string{
 	"analyze", "proposals", "json", "dry-run", "yes", "no-color",
 }
 
+var cleanStringFlags = []string{"product", "apply", "confirm"}
+
 type cleanCallCounts struct {
-	discovery int
-	analysis  int
-	proposals int
+	discovery     int
+	analysis      int
+	proposals     int
+	plan          int
+	apply         int
+	lastProduct   string
+	lastApplyPlan string
+	lastConfirm   string
 }
 
 func stubCleanRunners(t *testing.T) *cleanCallCounts {
@@ -26,6 +33,8 @@ func stubCleanRunners(t *testing.T) *cleanCallCounts {
 	oldDiscovery := cleanDiscoveryRunner
 	oldAnalysis := cleanAnalysisRunner
 	oldProposals := cleanProposalsRunner
+	oldPlan := cleanPlanRunner
+	oldApply := cleanApplyRunner
 	calls := &cleanCallCounts{}
 	cleanDiscoveryRunner = func(_ *cobra.Command, _ bool) error {
 		calls.discovery++
@@ -35,14 +44,28 @@ func stubCleanRunners(t *testing.T) *cleanCallCounts {
 		calls.analysis++
 		return nil
 	}
-	cleanProposalsRunner = func(_ *cobra.Command, _ bool) error {
+	cleanProposalsRunner = func(_ *cobra.Command, product string, _ bool) error {
 		calls.proposals++
+		calls.lastProduct = product
+		return nil
+	}
+	cleanPlanRunner = func(_ *cobra.Command, f cleanFlags) error {
+		calls.plan++
+		calls.lastProduct = f.Product
+		return nil
+	}
+	cleanApplyRunner = func(_ *cobra.Command, f cleanFlags) error {
+		calls.apply++
+		calls.lastApplyPlan = f.Apply
+		calls.lastConfirm = f.Confirm
 		return nil
 	}
 	t.Cleanup(func() {
 		cleanDiscoveryRunner = oldDiscovery
 		cleanAnalysisRunner = oldAnalysis
 		cleanProposalsRunner = oldProposals
+		cleanPlanRunner = oldPlan
+		cleanApplyRunner = oldApply
 	})
 	return calls
 }
@@ -51,6 +74,12 @@ func executeClean(t *testing.T, args ...string) error {
 	t.Helper()
 	for _, name := range cleanBoolFlags {
 		if err := cleanCmd.Flags().Set(name, "false"); err != nil {
+			t.Fatalf("reset --%s: %v", name, err)
+		}
+		cleanCmd.Flags().Lookup(name).Changed = false
+	}
+	for _, name := range cleanStringFlags {
+		if err := cleanCmd.Flags().Set(name, ""); err != nil {
 			t.Fatalf("reset --%s: %v", name, err)
 		}
 		cleanCmd.Flags().Lookup(name).Changed = false
@@ -72,6 +101,9 @@ func TestCleanCommandSafetyMatrix(t *testing.T) {
 		wantDiscovery bool
 		wantAnalysis  bool
 		wantProposals bool
+		wantPlan      bool
+		wantApply     bool
+		wantProduct   string
 		wantSubstring string
 	}{
 		{name: "default clean is discovery", wantDiscovery: true},
@@ -83,6 +115,13 @@ func TestCleanCommandSafetyMatrix(t *testing.T) {
 		{name: "analyze no-color is read-only analysis", args: []string{"--analyze", "--no-color"}, wantAnalysis: true},
 		{name: "proposals is read-only native discovery", args: []string{"--proposals"}, wantProposals: true},
 		{name: "proposals json is read-only native discovery", args: []string{"--proposals", "--json"}, wantProposals: true},
+		{name: "proposals pip", args: []string{"--proposals", "--product", "pip"}, wantProposals: true, wantProduct: "pip"},
+		{name: "proposals homebrew", args: []string{"--proposals", "--product", "homebrew"}, wantProposals: true, wantProduct: "homebrew"},
+		{name: "plan pip", args: []string{"--plan", "--product", "pip"}, wantPlan: true, wantProduct: "pip"},
+		{name: "plan homebrew dispatched to planner", args: []string{"--plan", "--product", "homebrew"}, wantPlan: true, wantProduct: "homebrew"},
+		{name: "plan pip json", args: []string{"--plan", "--product", "pip", "--json"}, wantPlan: true, wantProduct: "pip"},
+		{name: "apply with exact confirm", args: []string{"--apply", "plan-0123456789abcdef", "--confirm", "plan-0123456789abcdef"}, wantApply: true},
+		{name: "apply without confirm reaches confirmation gate", args: []string{"--apply", "plan-0123456789abcdef"}, wantApply: true},
 
 		{name: "safe rejected", args: []string{"--safe"}, wantErr: true, wantLegacyErr: true, wantSubstring: "--safe"},
 		{name: "dev rejected", args: []string{"--dev"}, wantErr: true, wantLegacyErr: true, wantSubstring: "--dev"},
@@ -110,13 +149,19 @@ func TestCleanCommandSafetyMatrix(t *testing.T) {
 		{name: "proposals with plan rejected", args: []string{"--proposals", "--plan"}, wantErr: true},
 		{name: "json alone rejected", args: []string{"--json"}, wantErr: true, wantSubstring: "--json requires --analyze, --plan or --proposals"},
 		{name: "unknown option rejected", args: []string{"--definitely-not-a-flag"}, wantErr: true},
+
+		{name: "unsupported product rejected", args: []string{"--proposals", "--product", "docker"}, wantErr: true, wantSubstring: "unsupported cleanup product"},
+		{name: "product without mode rejected", args: []string{"--product", "pip"}, wantErr: true, wantSubstring: "--product requires"},
+		{name: "product with apply rejected", args: []string{"--apply", "plan-0123456789abcdef", "--product", "pip"}, wantErr: true, wantSubstring: "cannot override"},
+		{name: "confirm alone rejected", args: []string{"--confirm", "plan-0123456789abcdef"}, wantErr: true, wantSubstring: "--confirm requires"},
+		{name: "apply with json rejected", args: []string{"--apply", "plan-0123456789abcdef", "--json"}, wantErr: true, wantSubstring: "--json is not supported"},
+		{name: "apply with plan rejected", args: []string{"--apply", "plan-0123456789abcdef", "--plan"}, wantErr: true, wantSubstring: "mutually exclusive"},
+		{name: "apply with legacy yes rejected", args: []string{"--apply", "plan-0123456789abcdef", "--yes"}, wantErr: true, wantLegacyErr: true},
 	}
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			calls.discovery = 0
-			calls.analysis = 0
-			calls.proposals = 0
+			*calls = cleanCallCounts{}
 
 			err := executeClean(t, tc.args...)
 			if tc.wantErr {
@@ -142,8 +187,20 @@ func TestCleanCommandSafetyMatrix(t *testing.T) {
 			if calls.proposals != boolToInt(tc.wantProposals) {
 				t.Fatalf("proposals calls = %d, want %d", calls.proposals, boolToInt(tc.wantProposals))
 			}
-			if tc.wantErr && (calls.discovery != 0 || calls.analysis != 0 || calls.proposals != 0) {
-				t.Fatalf("blocked command dispatched work: discovery=%d analysis=%d proposals=%d", calls.discovery, calls.analysis, calls.proposals)
+			if calls.plan != boolToInt(tc.wantPlan) {
+				t.Fatalf("plan calls = %d, want %d", calls.plan, boolToInt(tc.wantPlan))
+			}
+			if calls.apply != boolToInt(tc.wantApply) {
+				t.Fatalf("apply calls = %d, want %d", calls.apply, boolToInt(tc.wantApply))
+			}
+			if tc.wantProduct != "" && calls.lastProduct != tc.wantProduct {
+				t.Fatalf("product = %q, want %q", calls.lastProduct, tc.wantProduct)
+			}
+			if tc.wantApply && calls.lastApplyPlan != "plan-0123456789abcdef" {
+				t.Fatalf("apply plan = %q", calls.lastApplyPlan)
+			}
+			if tc.wantErr && (calls.discovery != 0 || calls.analysis != 0 || calls.proposals != 0 || calls.plan != 0 || calls.apply != 0) {
+				t.Fatalf("blocked command dispatched work: %+v", calls)
 			}
 		})
 	}
@@ -163,6 +220,12 @@ func TestValidateCleanFlagsDoesNotDependOnCobraState(t *testing.T) {
 	if err := validateCleanFlags(cleanFlags{Proposals: true, JSON: true}); err != nil {
 		t.Fatalf("proposals+json should be allowed: %v", err)
 	}
+	if err := validateCleanFlags(cleanFlags{Proposals: true, Product: "pip"}); err != nil {
+		t.Fatalf("pip proposals should be allowed: %v", err)
+	}
+	if err := validateCleanFlags(cleanFlags{Plan: true, Product: "pip", JSON: true}); err != nil {
+		t.Fatalf("pip plan+json should be allowed: %v", err)
+	}
 	if err := validateCleanFlags(cleanFlags{Plan: true, JSON: true}); err != nil {
 		t.Fatalf("plan+json should be allowed: %v", err)
 	}
@@ -171,5 +234,11 @@ func TestValidateCleanFlagsDoesNotDependOnCobraState(t *testing.T) {
 	}
 	if err := validateCleanFlags(cleanFlags{Docker: true}); !errors.Is(err, cleanup.ErrLegacyMutationDisabled) {
 		t.Fatalf("expected component selector rejection, got %v", err)
+	}
+	if err := validateCleanFlags(cleanFlags{Proposals: true, Product: "uv"}); err == nil {
+		t.Fatalf("expected unsupported product rejection")
+	}
+	if err := validateCleanFlags(cleanFlags{Apply: "plan-0123456789abcdef", Confirm: "plan-0123456789abcdef"}); err != nil {
+		t.Fatalf("exact apply confirmation should be allowed: %v", err)
 	}
 }

@@ -162,12 +162,25 @@ Inspect storage safely (default `clean` is read-only):
 ./bin/macdiag clean --plan
 ```
 
-Read-only native product proposals (Homebrew cache-only, non-executable):
+Read-only native product proposals (non-executable):
 
 ```bash
 ./bin/macdiag clean --proposals
+./bin/macdiag clean --proposals --product pip
+./bin/macdiag clean --proposals --product homebrew
 ./bin/macdiag clean --proposals --json
 ```
+
+Plan and apply a bounded pip wheel-cache cleanup. Planning writes an immutable
+plan; applying requires revalidation and the exact plan ID:
+
+```bash
+./bin/macdiag clean --plan --product pip
+./bin/macdiag clean --apply plan-0123456789abcdef --confirm plan-0123456789abcdef
+```
+
+Only `<pip cache>/wheels/<hash>/<file>.whl` files from the plan are removed.
+HTTP cache, environments, installed packages and configuration are preserved.
 
 Read-only disk usage analysis:
 
@@ -185,12 +198,18 @@ Deeper APFS and candidate discovery:
 
 ## Cleanup Safety
 
-Legacy cleanup execution is temporarily disabled while a reviewed execution
-policy is designed. This is enforced in code, not by a confirmation prompt.
+Legacy cleanup execution stays disabled while a reviewed execution policy is
+designed. This is enforced in code, not by a confirmation prompt.
 
-- `macdiag clean` now performs read-only storage discovery, not cleanup.
-- `clean --plan`, `clean --proposals`, `clean --analyze` and `analyze` remain
-  read-only.
+- `macdiag clean` performs read-only storage discovery, not legacy cleanup.
+- `clean --plan` without `--product`, `clean --proposals`, `clean --analyze` and
+  `analyze` remain read-only.
+- `clean --plan --product pip` writes a bounded, expiring, digest-protected
+  plan and deletes nothing.
+- `clean --apply <plan-id> --confirm <plan-id>` is the only mutation path. It
+  revalidates digest, expiry, cache boundary, target identities, hardlinks,
+  symlinks, transient markers and concurrent pip activity before removing
+  verified wheel-cache files.
 - `analyze --deep` is unchanged.
 - `--safe`, `--dev`, `--aggressive`, `--all`, `--docker`, `--ollama`,
   `--chrome`, `--brew`, `--xcode`, `--system`, `--yes` and `--dry-run` return

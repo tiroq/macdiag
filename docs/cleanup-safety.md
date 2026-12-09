@@ -31,8 +31,12 @@ not a safety boundary, so the gate is enforced in code.
 | `macdiag clean` | Read-only storage discovery (same as `--plan`) |
 | `macdiag clean --plan` | Read-only storage discovery |
 | `macdiag clean --plan --json` | Machine-readable read-only discovery |
-| `macdiag clean --proposals` | Read-only native product proposals (non-executable) |
+| `macdiag clean --proposals` | Read-only native product proposals (Homebrew, non-executable) |
+| `macdiag clean --proposals --product pip` | Read-only pip wheel-cache proposals (non-executable) |
+| `macdiag clean --proposals --product homebrew` | Same as the default Homebrew proposals |
 | `macdiag clean --proposals --json` | Machine-readable read-only proposals |
+| `macdiag clean --plan --product pip` | Write an immutable, expiring pip wheel-cache plan; deletes nothing |
+| `macdiag clean --apply <plan-id> --confirm <plan-id>` | Revalidate and execute exactly that plan |
 | `macdiag clean --analyze` | Read-only disk usage report |
 | `macdiag clean --analyze --json` | Machine-readable read-only report |
 | `macdiag analyze` | Read-only disk usage report |
@@ -40,8 +44,62 @@ not a safety boundary, so the gate is enforced in code.
 | `macdiag analyze --deep --json` | Machine-readable deep discovery (unchanged) |
 
 `clean --no-color` remains accepted for read-only output. `--json` requires
-`--analyze`, `--plan` or `--proposals`. `--plan`, `--analyze` and `--proposals`
-are mutually exclusive. Unknown options are rejected by the command parser.
+`--analyze`, `--plan` or `--proposals` and is rejected with `--apply`. `--plan`,
+`--analyze`, `--proposals` and `--apply` are mutually exclusive. `--product`
+accepts only `pip` and `homebrew`; any other value is rejected. Unknown options
+are rejected by the command parser.
+
+## pip wheel-cache planning and execution (Phase 3.2)
+
+Planning and execution are pip-only. Homebrew remains read-only.
+
+`clean --proposals --product pip` detects Python interpreters with `python3 -m
+pip`, records each interpreter's `sys.prefix`, `sys.base_prefix`, site-packages
+and `pip cache dir`, and inventories only `<cache>/wheels/<hash>/*.whl`. The
+`http-v2` HTTP cache is recorded as preserved and never inventoried. Cache roots
+inside Python prefixes, virtualenvs, Conda environments, Homebrew data or
+protected home directories are rejected, as are symlinked roots, symlink
+ancestry, multiple distinct cache roots, unreadable inventory and active
+transient markers. Multiply-linked wheels are blocked rather than counted.
+
+`clean --plan --product pip` refuses partial, ambiguous or unsafe scans and
+writes an owner-only plan under `~/Library/Application Support/macdiag/plans`
+(or `$MACDIAG_STATE_DIR/plans`). A plan contains schema and policy versions,
+creation and expiration times, the canonical pip cache root and its
+device/inode, exact target identities (device, inode, parent device/inode, size,
+link count, modification time), verified preconditions, blocked operations, a
+conditional `0..observed_st_blocks*512` estimate, and a SHA-256 integrity digest.
+The plan ID is derived from that digest. Planning performs no deletion.
+
+`clean --apply <plan-id> --confirm <plan-id>` rejects the whole operation unless
+all of these hold:
+
+- the plan file is a regular, owner-owned, non-group/other-writable file with a
+  matching ID and integrity digest, inside its validity window;
+- confirmation equals the exact plan ID (interactive users must type it);
+- no pip process is detectable and no `.lock`, `.tmp`, `.part` or `.incomplete`
+  marker exists under `wheels`;
+- the cache root is still a configured pip cache root, canonical, with unchanged
+  device and inode;
+- every target still has the planned regular-file identity, a single link and
+  the expected parent directory identity.
+
+Removal uses `os.Root`-scoped `Remove` on individual `wheels/<hash>/*.whl`
+paths only. There is no shell, no recursive directory deletion, no `pip cache
+purge`, and blocked or unplanned files are never touched. A failure after
+preflight produces a partial report; failed targets remain on disk. The plan is
+renamed to `*.executed` so it cannot be replayed.
+
+The report records planned, executed, skipped and failed operations, observed
+allocation, available filesystem bytes before and after, and the actual signed
+free-space delta. Deleted allocation is not equated with reclaimed space; the
+delta can be zero or negative because of APFS snapshots, clones, purgeable
+state and unrelated disk activity.
+
+Residual limitation: identity checks and `os.Root` narrow but cannot eliminate
+the final unlink race against a writer that controls the cache directory
+itself. The cache owner can already delete these files; macdiag adds no
+privilege. A plan's state directory is trusted as user-owned local state.
 
 ## Rejected compatibility surface
 
@@ -87,31 +145,30 @@ executor and makes no claim that a path match is sufficient authorization.
 
 ## Native proposals
 
-`clean --proposals` runs the Homebrew adapter. Every proposal keeps
-`execution_allowed=false`, verifies only cache-root boundaries and metadata, and
-never executes a native preview or cleanup command. Cellar contents, installed
-packages, configuration and persistent data are outside inventory scope. See
-[native-adapters.md](native-adapters.md) for the contract, detection rules,
-inventory limits, native preview evidence and the recommended pip cache first
-executor target.
+`clean --proposals` runs the Homebrew adapter by default; `--product pip` runs
+the pip wheel-cache adapter. Homebrew proposals keep `execution_allowed=false`
+and never execute a native preview or cleanup command. The pip adapter also
+emits only proposals; mutation requires the separate plan and apply steps above.
+Cellar contents, installed packages, configuration and persistent data are
+outside inventory scope. See [native-adapters.md](native-adapters.md) for the
+contract, detection rules and inventory limits.
 
 ## Deferred behavior
 
-- a reviewed planner that turns discovery candidates into ordered actions
-- explicit authorization for each action class and scope
-- an executor with TOCTOU-safe targeting, revalidation and an audit log
-- residual-disk and snapshot reconciliation
-- per-product adapters and measured before/after deltas
-- redacted export
+- adapters beyond pip for executable plans (Homebrew stays read-only)
+- APFS snapshot and purgeable reconciliation
+- durable audit logging beyond the execution report
+- redacted export of plans and reports
 
 ## Future boundaries
 
 1. **Planner**: read-only, deterministic, emits candidates with provenance and
-   uncertainty; never mutates.
+   uncertainty; never mutates. Implemented for pip wheel caches.
 2. **Authorization**: separate reviewed policy plus explicit user approval for
-   the concrete plan; no ambient or environment bypass.
+   the concrete plan; no ambient or environment bypass. Implemented as exact
+   plan-ID confirmation.
 3. **Executor**: consumes only authorized actions, enforces protected paths,
-   revalidates identity before removal, records an audit trail and reports
-   partial failure honestly.
+   revalidates identity before removal and reports partial failure honestly.
+   Implemented for individual pip wheel files.
 
-Until all three exist and are reviewed, legacy mutation stays unreachable.
+Legacy cleanup mutation remains unreachable.
