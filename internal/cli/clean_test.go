@@ -12,18 +12,20 @@ import (
 var cleanBoolFlags = []string{
 	"plan", "safe", "dev", "aggressive", "all",
 	"docker", "ollama", "chrome", "brew", "xcode", "system",
-	"analyze", "json", "dry-run", "yes", "no-color",
+	"analyze", "proposals", "json", "dry-run", "yes", "no-color",
 }
 
 type cleanCallCounts struct {
 	discovery int
 	analysis  int
+	proposals int
 }
 
 func stubCleanRunners(t *testing.T) *cleanCallCounts {
 	t.Helper()
 	oldDiscovery := cleanDiscoveryRunner
 	oldAnalysis := cleanAnalysisRunner
+	oldProposals := cleanProposalsRunner
 	calls := &cleanCallCounts{}
 	cleanDiscoveryRunner = func(_ *cobra.Command, _ bool) error {
 		calls.discovery++
@@ -33,9 +35,14 @@ func stubCleanRunners(t *testing.T) *cleanCallCounts {
 		calls.analysis++
 		return nil
 	}
+	cleanProposalsRunner = func(_ *cobra.Command, _ bool) error {
+		calls.proposals++
+		return nil
+	}
 	t.Cleanup(func() {
 		cleanDiscoveryRunner = oldDiscovery
 		cleanAnalysisRunner = oldAnalysis
+		cleanProposalsRunner = oldProposals
 	})
 	return calls
 }
@@ -64,6 +71,7 @@ func TestCleanCommandSafetyMatrix(t *testing.T) {
 		wantLegacyErr bool
 		wantDiscovery bool
 		wantAnalysis  bool
+		wantProposals bool
 		wantSubstring string
 	}{
 		{name: "default clean is discovery", wantDiscovery: true},
@@ -73,6 +81,8 @@ func TestCleanCommandSafetyMatrix(t *testing.T) {
 		{name: "analyze is read-only analysis", args: []string{"--analyze"}, wantAnalysis: true},
 		{name: "analyze json is read-only analysis", args: []string{"--analyze", "--json"}, wantAnalysis: true},
 		{name: "analyze no-color is read-only analysis", args: []string{"--analyze", "--no-color"}, wantAnalysis: true},
+		{name: "proposals is read-only native discovery", args: []string{"--proposals"}, wantProposals: true},
+		{name: "proposals json is read-only native discovery", args: []string{"--proposals", "--json"}, wantProposals: true},
 
 		{name: "safe rejected", args: []string{"--safe"}, wantErr: true, wantLegacyErr: true, wantSubstring: "--safe"},
 		{name: "dev rejected", args: []string{"--dev"}, wantErr: true, wantLegacyErr: true, wantSubstring: "--dev"},
@@ -97,7 +107,8 @@ func TestCleanCommandSafetyMatrix(t *testing.T) {
 		{name: "analyze with component rejected", args: []string{"--analyze", "--docker"}, wantErr: true, wantLegacyErr: true},
 		{name: "analyze with yes rejected", args: []string{"--analyze", "--yes"}, wantErr: true, wantLegacyErr: true},
 		{name: "plan with analyze rejected", args: []string{"--plan", "--analyze"}, wantErr: true},
-		{name: "json alone rejected", args: []string{"--json"}, wantErr: true, wantSubstring: "--json requires --analyze or --plan"},
+		{name: "proposals with plan rejected", args: []string{"--proposals", "--plan"}, wantErr: true},
+		{name: "json alone rejected", args: []string{"--json"}, wantErr: true, wantSubstring: "--json requires --analyze, --plan or --proposals"},
 		{name: "unknown option rejected", args: []string{"--definitely-not-a-flag"}, wantErr: true},
 	}
 
@@ -105,6 +116,7 @@ func TestCleanCommandSafetyMatrix(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			calls.discovery = 0
 			calls.analysis = 0
+			calls.proposals = 0
 
 			err := executeClean(t, tc.args...)
 			if tc.wantErr {
@@ -127,8 +139,11 @@ func TestCleanCommandSafetyMatrix(t *testing.T) {
 			if calls.analysis != boolToInt(tc.wantAnalysis) {
 				t.Fatalf("analysis calls = %d, want %d", calls.analysis, boolToInt(tc.wantAnalysis))
 			}
-			if tc.wantErr && (calls.discovery != 0 || calls.analysis != 0) {
-				t.Fatalf("blocked command dispatched work: discovery=%d analysis=%d", calls.discovery, calls.analysis)
+			if calls.proposals != boolToInt(tc.wantProposals) {
+				t.Fatalf("proposals calls = %d, want %d", calls.proposals, boolToInt(tc.wantProposals))
+			}
+			if tc.wantErr && (calls.discovery != 0 || calls.analysis != 0 || calls.proposals != 0) {
+				t.Fatalf("blocked command dispatched work: discovery=%d analysis=%d proposals=%d", calls.discovery, calls.analysis, calls.proposals)
 			}
 		})
 	}
@@ -144,6 +159,9 @@ func boolToInt(v bool) int {
 func TestValidateCleanFlagsDoesNotDependOnCobraState(t *testing.T) {
 	if err := validateCleanFlags(cleanFlags{}); err != nil {
 		t.Fatalf("empty flags should be read-only discovery: %v", err)
+	}
+	if err := validateCleanFlags(cleanFlags{Proposals: true, JSON: true}); err != nil {
+		t.Fatalf("proposals+json should be allowed: %v", err)
 	}
 	if err := validateCleanFlags(cleanFlags{Plan: true, JSON: true}); err != nil {
 		t.Fatalf("plan+json should be allowed: %v", err)

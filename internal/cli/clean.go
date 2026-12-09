@@ -21,6 +21,7 @@ var (
 	cleanXcode      bool
 	cleanSystem     bool
 	cleanAnalyze    bool
+	cleanProposals  bool
 	cleanJSON       bool
 	cleanDryRun     bool
 	cleanYes        bool
@@ -40,6 +41,7 @@ type cleanFlags struct {
 	System     bool
 	Plan       bool
 	Analyze    bool
+	Proposals  bool
 	JSON       bool
 	DryRun     bool
 	Yes        bool
@@ -50,6 +52,7 @@ type cleanFlags struct {
 var (
 	cleanDiscoveryRunner = runStorageDiscovery
 	cleanAnalysisRunner  = runCleanAnalysis
+	cleanProposalsRunner = runNativeProposals
 )
 
 var cleanCmd = &cobra.Command{
@@ -72,6 +75,7 @@ until a reviewed execution policy exists. Levels, component selectors, --yes and
 			System:     cleanSystem,
 			Plan:       cleanPlan,
 			Analyze:    cleanAnalyze,
+			Proposals:  cleanProposals,
 			JSON:       cleanJSON,
 			DryRun:     cleanDryRun,
 			Yes:        cleanYes,
@@ -82,6 +86,9 @@ until a reviewed execution policy exists. Levels, component selectors, --yes and
 		}
 		if f.Analyze {
 			return cleanAnalysisRunner(cmd, f)
+		}
+		if f.Proposals {
+			return cleanProposalsRunner(cmd, f.JSON)
 		}
 		return cleanDiscoveryRunner(cmd, f.JSON)
 	},
@@ -113,11 +120,17 @@ func validateCleanFlags(f cleanFlags) error {
 	if f.DryRun {
 		return fmt.Errorf("%w: --dry-run is only meaningful for legacy mutation", cleanup.ErrLegacyMutationDisabled)
 	}
-	if f.Plan && f.Analyze {
-		return fmt.Errorf("--plan cannot be combined with --analyze")
+	modes := 0
+	for _, selected := range []bool{f.Plan, f.Analyze, f.Proposals} {
+		if selected {
+			modes++
+		}
 	}
-	if f.JSON && !f.Analyze && !f.Plan {
-		return fmt.Errorf("--json requires --analyze or --plan")
+	if modes > 1 {
+		return fmt.Errorf("--plan, --analyze and --proposals are mutually exclusive")
+	}
+	if f.JSON && modes == 0 {
+		return fmt.Errorf("--json requires --analyze, --plan or --proposals")
 	}
 	return nil
 }
@@ -151,7 +164,8 @@ func init() {
 
 	cleanCmd.Flags().BoolVar(&cleanPlan, "plan", false, "Read-only storage discovery (default)")
 	cleanCmd.Flags().BoolVar(&cleanAnalyze, "analyze", false, "Read-only disk usage analysis")
-	cleanCmd.Flags().BoolVar(&cleanJSON, "json", false, "Output JSON (requires --analyze or --plan)")
+	cleanCmd.Flags().BoolVar(&cleanProposals, "proposals", false, "Read-only native cleanup proposals")
+	cleanCmd.Flags().BoolVar(&cleanJSON, "json", false, "Output JSON (requires --analyze, --plan or --proposals)")
 	cleanCmd.Flags().BoolVar(&cleanDryRun, "dry-run", false, "Rejected: legacy cleanup is disabled")
 	cleanCmd.Flags().BoolVar(&cleanYes, "yes", false, "Rejected: legacy cleanup is disabled")
 	cleanCmd.Flags().BoolVar(&cleanNoColor, "no-color", false, "Disable colored output")

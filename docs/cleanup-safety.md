@@ -31,6 +31,8 @@ not a safety boundary, so the gate is enforced in code.
 | `macdiag clean` | Read-only storage discovery (same as `--plan`) |
 | `macdiag clean --plan` | Read-only storage discovery |
 | `macdiag clean --plan --json` | Machine-readable read-only discovery |
+| `macdiag clean --proposals` | Read-only native product proposals (non-executable) |
+| `macdiag clean --proposals --json` | Machine-readable read-only proposals |
 | `macdiag clean --analyze` | Read-only disk usage report |
 | `macdiag clean --analyze --json` | Machine-readable read-only report |
 | `macdiag analyze` | Read-only disk usage report |
@@ -38,7 +40,8 @@ not a safety boundary, so the gate is enforced in code.
 | `macdiag analyze --deep --json` | Machine-readable deep discovery (unchanged) |
 
 `clean --no-color` remains accepted for read-only output. `--json` requires
-`--analyze` or `--plan`. Unknown options are rejected by the command parser.
+`--analyze`, `--plan` or `--proposals`. `--plan`, `--analyze` and `--proposals`
+are mutually exclusive. Unknown options are rejected by the command parser.
 
 ## Rejected compatibility surface
 
@@ -81,6 +84,16 @@ authorizes access:
 
 Path classification alone does not make deletion safe. This phase implements no
 executor and makes no claim that a path match is sufficient authorization.
+
+## Native proposals
+
+`clean --proposals` runs the Homebrew adapter. Every proposal keeps
+`execution_allowed=false`, verifies only cache-root boundaries and metadata, and
+never executes a native preview or cleanup command. Cellar contents, installed
+packages, configuration and persistent data are outside inventory scope. See
+[native-adapters.md](native-adapters.md) for the contract, detection rules,
+inventory limits, native preview evidence and the recommended pip cache first
+executor target.
 
 ## Deferred behavior
 
