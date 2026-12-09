@@ -21,8 +21,8 @@ macdiag currently provides six user-facing workflows:
 - `snapshot`: one sample with a human-readable summary or JSON output
 - `record`: time-bounded sampling session written to disk and summarized on completion
 - `export`: render a recorded session as Markdown or JSON
-- `clean`: cleanup and disk-space analysis workflows for developer machines
-- `analyze`: alias for disk-space analysis mode without deletion
+- `clean`: read-only storage discovery and disk-space analysis (legacy cleanup mutation is disabled)
+- `analyze`: read-only disk-space analysis, or `--deep` APFS discovery
 
 The built-in analyzer currently detects:
 
@@ -155,23 +155,51 @@ Use the dedicated analyze alias with JSON:
 ./bin/macdiag analyze --json
 ```
 
-Run safe cleanup (default behavior):
+Inspect storage safely (default `clean` is read-only):
 
 ```bash
 ./bin/macdiag clean
+./bin/macdiag clean --plan
 ```
 
-Run aggressive cleanup without prompt:
+Read-only disk usage analysis:
 
 ```bash
-./bin/macdiag clean --aggressive --yes
+./bin/macdiag clean --analyze
+./bin/macdiag clean --analyze --json
 ```
 
-Preview cleanup actions only:
+Deeper APFS and candidate discovery:
 
 ```bash
-./bin/macdiag clean --docker --dry-run
+./bin/macdiag analyze --deep
+./bin/macdiag analyze --deep --json
 ```
+
+## Cleanup Safety
+
+Legacy cleanup execution is temporarily disabled while a reviewed execution
+policy is designed. This is enforced in code, not by a confirmation prompt.
+
+- `macdiag clean` now performs read-only storage discovery, not cleanup.
+- `clean --plan`, `clean --analyze` and `analyze` remain read-only.
+- `analyze --deep` is unchanged.
+- `--safe`, `--dev`, `--aggressive`, `--all`, `--docker`, `--ollama`,
+  `--chrome`, `--brew`, `--xcode`, `--system`, `--yes` and `--dry-run` return
+  explicit errors. They are not silently ignored.
+- Direct `cleanup.Run` mutation requests also fail closed. No environment
+  variable, configuration file or noninteractive invocation bypasses the gate.
+
+Protected data includes user documents and repositories, Docker volumes and
+persistent databases, active containers and application state, AI agent
+sessions/history/credentials, local models and datasets, Python and Conda
+environments, browser site storage, cloud-synchronized data, Trash contents,
+system-managed snapshots and swap, and unknown filesystem objects.
+
+Discovery and path classification alone do not make deletion safe. No cleanup
+executor exists yet. See [docs/cleanup-safety.md](docs/cleanup-safety.md) for the
+policy, compatibility changes and deferred planner/authorization/executor
+boundaries.
 
 ## Session Storage
 

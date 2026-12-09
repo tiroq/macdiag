@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -21,6 +22,16 @@ const (
 	LevelSafe       = "safe"
 	LevelDev        = "dev"
 	LevelAggressive = "aggressive"
+)
+
+var (
+	// ErrLegacyMutationDisabled is returned whenever a caller requests legacy
+	// cleanup mutation. Removal stays unreachable until a reviewed execution
+	// policy, authorization step and audit trail exist.
+	ErrLegacyMutationDisabled = errors.New("legacy cleanup mutation is disabled")
+	// ErrReadOnlySelection rejects level or component selectors in read-only
+	// analysis instead of silently ignoring them.
+	ErrReadOnlySelection = errors.New("cleanup selection is not allowed in read-only mode")
 )
 
 // Options configures clean/analyze runs.
@@ -43,6 +54,8 @@ type Options struct {
 	DoDevCaches  bool
 	HasLevel     bool
 	HasComponent bool
+	// Runner overrides command execution for tests; nil uses the OS runner.
+	Runner runner.Runner
 }
 
 type componentMeasurement struct {
@@ -63,7 +76,9 @@ type app struct {
 	colorRed     string
 }
 
-// Run executes cleanup or analysis based on options.
+// Run executes read-only analysis. Legacy cleanup mutation fails closed until a
+// reviewed execution policy exists; every level/component request is rejected
+// before any external command or filesystem mutation can run.
 func Run(ctx context.Context, opts Options) error {
 	opts = normalizeOptions(opts)
 
@@ -76,10 +91,17 @@ func Run(ctx context.Context, opts Options) error {
 	if opts.Input == nil {
 		opts.Input = os.Stdin
 	}
-	a := &app{opts: opts, r: runner.New()}
+	r := opts.Runner
+	if r == nil {
+		r = runner.New()
+	}
+	a := &app{opts: opts, r: r}
 	a.initColors()
 
 	if opts.AnalyzeOnly {
+		if err := validateReadOnlyOptions(opts); err != nil {
+			return err
+		}
 		if opts.AnalyzeJSON {
 			return a.analyzeDiskJSON(ctx)
 		}
@@ -88,54 +110,18 @@ func Run(ctx context.Context, opts Options) error {
 		return nil
 	}
 
-	a.section("Cleanup Starting")
-	a.printf("Level: %s | Dry-run: %v\n", opts.Level, opts.DryRun)
-	a.printf("System storage before:\n")
-	a.printCommand(ctx, "df", "-h", "/System/Volumes/Data")
+	return ErrLegacyMutationDisabled
+}
 
-	if opts.Level == LevelAggressive {
-		ok, err := a.confirmAggressive()
-		if err != nil {
-			return err
-		}
-		if !ok {
-			a.logError("Cancelled aggressive cleanup")
-			return nil
-		}
+func validateReadOnlyOptions(opts Options) error {
+	if opts.Level != "" && opts.Level != LevelSafe {
+		return fmt.Errorf("%w: level %q", ErrReadOnlySelection, opts.Level)
 	}
-
-	if opts.DoDocker {
-		a.cleanupDocker(ctx)
+	if opts.HasLevel || opts.HasComponent || opts.DryRun || opts.SkipConfirm ||
+		opts.DoDocker || opts.DoOllama || opts.DoXcode || opts.DoHomebrew ||
+		opts.DoSystem || opts.DoChrome || opts.DoDevCaches {
+		return ErrReadOnlySelection
 	}
-	if opts.DoOllama {
-		a.cleanupOllama(ctx)
-	}
-	if opts.DoHomebrew {
-		a.cleanupHomebrew(ctx)
-	}
-	if opts.DoChrome {
-		a.cleanupChrome(ctx)
-	}
-	if opts.DoXcode {
-		a.cleanupXcode(ctx)
-	}
-	if opts.DoDevCaches {
-		a.cleanupDevCaches(ctx)
-	}
-	if opts.DoSystem {
-		a.cleanupSystem(ctx)
-	}
-
-	a.section("Cleanup Complete")
-	a.printf("System storage after:\n")
-	a.printCommand(ctx, "df", "-h", "/System/Volumes/Data")
-
-	if len(a.measurements) > 0 {
-		a.printSummary(ctx)
-	}
-
-	a.printf("\nLargest directories in home:\n")
-	a.printCommand(ctx, "sh", "-c", `du -hd 1 "$HOME" 2>/dev/null | sort -hr | head -15`)
 	return nil
 }
 
@@ -307,6 +293,11 @@ func isTerminal(in io.Reader) bool {
 	}
 	return (stat.Mode() & os.ModeCharDevice) != 0
 }
+
+// Legacy mutation implementations below are retained for a future reviewed
+// executor. Run never dispatches them while ErrLegacyMutationDisabled is in
+// force. Re-wiring any of them requires an execution policy, an explicit
+// authorization step, an audit trail and protected-path enforcement.
 
 func (a *app) cleanupDocker(ctx context.Context) {
 	if !commandExists("docker") {
@@ -759,29 +750,6 @@ func normalizeOptions(opts Options) Options {
 	if opts.Level == "" {
 		opts.Level = LevelSafe
 	}
-	if !opts.DoDevCaches {
-		opts.DoDevCaches = true
-	}
-
-	if !opts.HasLevel && !opts.HasComponent && !opts.AnalyzeOnly {
-		opts.Level = LevelSafe
-		opts.DoDocker = true
-		opts.DoOllama = true
-		opts.DoHomebrew = true
-		opts.DoChrome = true
-		opts.DoXcode = true
-		opts.DoSystem = true
-	}
-
-	if opts.HasLevel && !opts.HasComponent {
-		opts.DoDocker = true
-		opts.DoOllama = true
-		opts.DoHomebrew = true
-		opts.DoChrome = true
-		opts.DoXcode = true
-		opts.DoSystem = true
-	}
-
 	return opts
 }
 

@@ -39,7 +39,7 @@ Registry v1 contains conservative discovery rules for common app, developer, upd
 
 ## Known limitations and next steps
 
-- Legacy clean execution is unchanged and must NOT be treated as governed by the new registry. In particular default components, dev/aggressive Docker pruning, broad model/cache deletion, and component selection require a separate safety review. Do not use legacy clean for this investigation.
+- Legacy clean execution is disabled. `cleanup.Run` supports read-only analysis only; default `clean` now performs discovery and legacy levels/component flags return explicit errors. See [cleanup-safety.md](cleanup-safety.md). Do not re-enable legacy clean without a reviewed execution policy.
 - No native cleanup previews, live process/owner checks, installed-version discovery, snapshot-exclusive space, deleted-open-file accounting, Docker daemon inventory or complete filesystem reconciliation yet.
 - No executor, target-free optimizer or measured after-cleanup delta.
 - A metadata walk is time/entry bounded on a best-effort basis; an individual filesystem syscall may block.

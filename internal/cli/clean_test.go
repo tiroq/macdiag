@@ -1,57 +1,157 @@
 package cli
 
 import (
+	"errors"
+	"strings"
 	"testing"
 
+	"github.com/spf13/cobra"
 	"github.com/tiroq/macdiag/internal/app/cleanup"
 )
 
-func TestResolveCleanOptionsRejectsMultipleLevels(t *testing.T) {
-	_, err := resolveCleanOptions(cleanFlags{Safe: true, Dev: true})
-	if err == nil {
-		t.Fatalf("expected error for multiple levels")
+var cleanBoolFlags = []string{
+	"plan", "safe", "dev", "aggressive", "all",
+	"docker", "ollama", "chrome", "brew", "xcode", "system",
+	"analyze", "json", "dry-run", "yes", "no-color",
+}
+
+type cleanCallCounts struct {
+	discovery int
+	analysis  int
+}
+
+func stubCleanRunners(t *testing.T) *cleanCallCounts {
+	t.Helper()
+	oldDiscovery := cleanDiscoveryRunner
+	oldAnalysis := cleanAnalysisRunner
+	calls := &cleanCallCounts{}
+	cleanDiscoveryRunner = func(_ *cobra.Command, _ bool) error {
+		calls.discovery++
+		return nil
+	}
+	cleanAnalysisRunner = func(_ *cobra.Command, _ cleanFlags) error {
+		calls.analysis++
+		return nil
+	}
+	t.Cleanup(func() {
+		cleanDiscoveryRunner = oldDiscovery
+		cleanAnalysisRunner = oldAnalysis
+	})
+	return calls
+}
+
+func executeClean(t *testing.T, args ...string) error {
+	t.Helper()
+	for _, name := range cleanBoolFlags {
+		if err := cleanCmd.Flags().Set(name, "false"); err != nil {
+			t.Fatalf("reset --%s: %v", name, err)
+		}
+		cleanCmd.Flags().Lookup(name).Changed = false
+	}
+	if err := cleanCmd.Flags().Parse(args); err != nil {
+		return err
+	}
+	return cleanCmd.RunE(cleanCmd, nil)
+}
+
+func TestCleanCommandSafetyMatrix(t *testing.T) {
+	calls := stubCleanRunners(t)
+
+	tests := []struct {
+		name          string
+		args          []string
+		wantErr       bool
+		wantLegacyErr bool
+		wantDiscovery bool
+		wantAnalysis  bool
+		wantSubstring string
+	}{
+		{name: "default clean is discovery", wantDiscovery: true},
+		{name: "plan is discovery", args: []string{"--plan"}, wantDiscovery: true},
+		{name: "plan json is discovery", args: []string{"--plan", "--json"}, wantDiscovery: true},
+		{name: "plan no-color is discovery", args: []string{"--plan", "--no-color"}, wantDiscovery: true},
+		{name: "analyze is read-only analysis", args: []string{"--analyze"}, wantAnalysis: true},
+		{name: "analyze json is read-only analysis", args: []string{"--analyze", "--json"}, wantAnalysis: true},
+		{name: "analyze no-color is read-only analysis", args: []string{"--analyze", "--no-color"}, wantAnalysis: true},
+
+		{name: "safe rejected", args: []string{"--safe"}, wantErr: true, wantLegacyErr: true, wantSubstring: "--safe"},
+		{name: "dev rejected", args: []string{"--dev"}, wantErr: true, wantLegacyErr: true, wantSubstring: "--dev"},
+		{name: "aggressive rejected noninteractive", args: []string{"--aggressive"}, wantErr: true, wantLegacyErr: true, wantSubstring: "--aggressive"},
+		{name: "all rejected", args: []string{"--all"}, wantErr: true, wantLegacyErr: true, wantSubstring: "--all"},
+		{name: "yes rejected", args: []string{"--yes"}, wantErr: true, wantLegacyErr: true, wantSubstring: "--yes"},
+		{name: "dry-run rejected", args: []string{"--dry-run"}, wantErr: true, wantLegacyErr: true, wantSubstring: "--dry-run"},
+
+		{name: "docker rejected", args: []string{"--docker"}, wantErr: true, wantLegacyErr: true, wantSubstring: "--docker"},
+		{name: "ollama rejected", args: []string{"--ollama"}, wantErr: true, wantLegacyErr: true, wantSubstring: "--ollama"},
+		{name: "chrome rejected", args: []string{"--chrome"}, wantErr: true, wantLegacyErr: true, wantSubstring: "--chrome"},
+		{name: "brew rejected", args: []string{"--brew"}, wantErr: true, wantLegacyErr: true, wantSubstring: "--brew"},
+		{name: "xcode rejected", args: []string{"--xcode"}, wantErr: true, wantLegacyErr: true, wantSubstring: "--xcode"},
+		{name: "system rejected", args: []string{"--system"}, wantErr: true, wantLegacyErr: true, wantSubstring: "--system"},
+
+		{name: "multiple components rejected", args: []string{"--docker", "--ollama"}, wantErr: true, wantLegacyErr: true, wantSubstring: "--docker, --ollama"},
+		{name: "multiple levels rejected", args: []string{"--safe", "--dev"}, wantErr: true, wantLegacyErr: true, wantSubstring: "--safe, --dev"},
+		{name: "aggressive with yes rejected", args: []string{"--aggressive", "--yes"}, wantErr: true, wantLegacyErr: true},
+		{name: "plan with aggressive rejected", args: []string{"--plan", "--aggressive"}, wantErr: true, wantLegacyErr: true},
+		{name: "plan with yes rejected", args: []string{"--plan", "--yes"}, wantErr: true, wantLegacyErr: true},
+		{name: "plan with dry-run rejected", args: []string{"--plan", "--dry-run"}, wantErr: true, wantLegacyErr: true},
+		{name: "analyze with component rejected", args: []string{"--analyze", "--docker"}, wantErr: true, wantLegacyErr: true},
+		{name: "analyze with yes rejected", args: []string{"--analyze", "--yes"}, wantErr: true, wantLegacyErr: true},
+		{name: "plan with analyze rejected", args: []string{"--plan", "--analyze"}, wantErr: true},
+		{name: "json alone rejected", args: []string{"--json"}, wantErr: true, wantSubstring: "--json requires --analyze or --plan"},
+		{name: "unknown option rejected", args: []string{"--definitely-not-a-flag"}, wantErr: true},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			calls.discovery = 0
+			calls.analysis = 0
+
+			err := executeClean(t, tc.args...)
+			if tc.wantErr {
+				if err == nil {
+					t.Fatalf("expected error")
+				}
+				if tc.wantLegacyErr && !errors.Is(err, cleanup.ErrLegacyMutationDisabled) {
+					t.Fatalf("expected legacy mutation error, got %v", err)
+				}
+				if tc.wantSubstring != "" && !strings.Contains(err.Error(), tc.wantSubstring) {
+					t.Fatalf("expected error to mention %q, got %v", tc.wantSubstring, err)
+				}
+			} else if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+
+			if calls.discovery != boolToInt(tc.wantDiscovery) {
+				t.Fatalf("discovery calls = %d, want %d", calls.discovery, boolToInt(tc.wantDiscovery))
+			}
+			if calls.analysis != boolToInt(tc.wantAnalysis) {
+				t.Fatalf("analysis calls = %d, want %d", calls.analysis, boolToInt(tc.wantAnalysis))
+			}
+			if tc.wantErr && (calls.discovery != 0 || calls.analysis != 0) {
+				t.Fatalf("blocked command dispatched work: discovery=%d analysis=%d", calls.discovery, calls.analysis)
+			}
+		})
 	}
 }
 
-func TestResolveCleanOptionsDefaultsToSafe(t *testing.T) {
-	opts, err := resolveCleanOptions(cleanFlags{})
-	if err != nil {
-		t.Fatalf("resolve options: %v", err)
+func boolToInt(v bool) int {
+	if v {
+		return 1
 	}
-	if opts.Level != cleanup.LevelSafe {
-		t.Fatalf("expected safe level, got %q", opts.Level)
-	}
+	return 0
 }
 
-func TestResolveCleanOptionsAllMapsToAggressive(t *testing.T) {
-	opts, err := resolveCleanOptions(cleanFlags{All: true})
-	if err != nil {
-		t.Fatalf("resolve options: %v", err)
+func TestValidateCleanFlagsDoesNotDependOnCobraState(t *testing.T) {
+	if err := validateCleanFlags(cleanFlags{}); err != nil {
+		t.Fatalf("empty flags should be read-only discovery: %v", err)
 	}
-	if opts.Level != cleanup.LevelAggressive {
-		t.Fatalf("expected aggressive level, got %q", opts.Level)
+	if err := validateCleanFlags(cleanFlags{Plan: true, JSON: true}); err != nil {
+		t.Fatalf("plan+json should be allowed: %v", err)
 	}
-}
-
-func TestResolveCleanOptionsJSONRequiresAnalyze(t *testing.T) {
-	_, err := resolveCleanOptions(cleanFlags{JSON: true})
-	if err == nil {
-		t.Fatalf("expected error for json without analyze")
+	if err := validateCleanFlags(cleanFlags{Analyze: true, JSON: true}); err != nil {
+		t.Fatalf("analyze+json should be allowed: %v", err)
 	}
-}
-
-func TestResolveCleanOptionsComponentSelection(t *testing.T) {
-	opts, err := resolveCleanOptions(cleanFlags{Docker: true})
-	if err != nil {
-		t.Fatalf("resolve options: %v", err)
-	}
-	if !opts.DoDocker {
-		t.Fatalf("expected docker to be enabled")
-	}
-	if opts.DoHomebrew || opts.DoChrome || opts.DoXcode || opts.DoSystem || opts.DoOllama {
-		t.Fatalf("expected only selected component in raw options")
-	}
-	if !opts.HasComponent {
-		t.Fatalf("expected has component to be true")
+	if err := validateCleanFlags(cleanFlags{Docker: true}); !errors.Is(err, cleanup.ErrLegacyMutationDisabled) {
+		t.Fatalf("expected component selector rejection, got %v", err)
 	}
 }
