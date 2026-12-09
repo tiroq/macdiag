@@ -49,10 +49,38 @@ type Footprint struct {
 	Notes                  []string `json:"notes,omitempty"`
 }
 
+type ReclaimState string
+
+const (
+	ReclaimEstimated ReclaimState = "estimated"
+	ReclaimUnknown   ReclaimState = "unknown"
+	ReclaimExcluded  ReclaimState = "excluded"
+)
+
 type Estimate struct {
-	MinBytes uint64 `json:"min_bytes"`
-	MaxBytes uint64 `json:"max_bytes"`
-	Basis    string `json:"basis"`
+	State    ReclaimState `json:"state"`
+	MinBytes *uint64      `json:"min_bytes,omitempty"`
+	MaxBytes *uint64      `json:"max_bytes,omitempty"`
+	Basis    string       `json:"basis"`
+}
+
+const bytesPerBlock uint64 = 512
+
+// canAddBytes reports whether a+b fits in uint64. Callers must not wrap.
+func canAddBytes(a, b uint64) bool {
+	return a <= ^uint64(0)-b
+}
+
+// allocatedBytes converts a Darwin st_blocks count without wrapping.
+func allocatedBytes(blocks int64) (uint64, bool) {
+	if blocks < 0 {
+		return 0, false
+	}
+	b := uint64(blocks)
+	if b > ^uint64(0)/bytesPerBlock {
+		return 0, false
+	}
+	return b * bytesPerBlock, true
 }
 
 type inodeKey struct {
@@ -200,7 +228,17 @@ func Scan(ctx context.Context, root string, maxEntries uint64) Footprint {
 			return nil
 		}
 		logical := uint64(info.Size())
-		allocated := uint64(st.Blocks) * 512
+		allocated, ok := allocatedBytes(st.Blocks)
+		if !ok {
+			f.Errors++
+			mark("allocated byte count overflow")
+			return nil
+		}
+		if !canAddBytes(f.LogicalBytes, logical) || !canAddBytes(f.AllocatedBytes, allocated) {
+			f.Errors++
+			mark("cumulative byte accounting overflow")
+			return fs.SkipAll
+		}
 		f.UniqueFiles++
 		f.LogicalBytes += logical
 		f.AllocatedBytes += allocated
@@ -220,14 +258,21 @@ func Scan(ctx context.Context, root string, maxEntries uint64) Footprint {
 	return f
 }
 
-func estimate(r Risk, f Footprint) *Estimate {
+// estimate keeps policy exclusion, absence of data and conditional estimates
+// distinct. It never reports an excluded candidate as a zero-byte reclaim.
+func estimate(r Risk, f Footprint) Estimate {
 	if r == Protected || r == DiagnosticOnly {
-		return &Estimate{Basis: "excluded by policy"}
+		return Estimate{State: ReclaimExcluded, Basis: "excluded by policy; no reclaim estimate applies"}
 	}
-	if r != ConditionalSafe || f.State != Complete || f.DatalessFiles != 0 || f.SkippedSymlinks != 0 || f.MultiplyLinkedFiles != 0 {
-		return nil
+	if r != ConditionalSafe {
+		return Estimate{State: ReclaimUnknown, Basis: "risk class requires native verification; no reclaim estimate"}
 	}
-	return &Estimate{MaxBytes: f.AllocatedBytes, Basis: "conditional upper estimate only; preconditions, shared extents and actual free-space delta unverified"}
+	if f.State != Complete || f.DatalessFiles != 0 || f.SkippedSymlinks != 0 || f.MultiplyLinkedFiles != 0 {
+		return Estimate{State: ReclaimUnknown, Basis: "candidate footprint incomplete or shared; no reclaim estimate"}
+	}
+	zero := uint64(0)
+	max := f.AllocatedBytes
+	return Estimate{State: ReclaimEstimated, MinBytes: &zero, MaxBytes: &max, Basis: "conditional upper estimate only; preconditions, shared extents and actual free-space delta unverified"}
 }
 
 // ScanWithBudget bounds individual rule walks. An incomplete result is retained.

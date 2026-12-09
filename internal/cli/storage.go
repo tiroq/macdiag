@@ -26,6 +26,7 @@ func runStorageDiscovery(cmd *cobra.Command, jsonOutput bool) error {
 		return encoder.Encode(report)
 	}
 	fmt.Fprintln(out, "Storage discovery (metadata only; no cleanup performed)")
+	fmt.Fprintf(out, "Discovery state: %s\n", report.DiscoveryState)
 	fmt.Fprintf(out, "APFS: %s; Data container: %s\n", report.APFS.State, report.APFS.DataContainer)
 	for _, container := range report.APFS.Containers {
 		fmt.Fprintf(out, "  %s capacity=%s free=%s\n", container.ContainerReference, byteValue(container.CapacityCeiling), byteValue(container.CapacityFree))
@@ -48,10 +49,10 @@ func runStorageDiscovery(cmd *cobra.Command, jsonOutput bool) error {
 		if f.State == storage.Complete || f.State == storage.Partial {
 			fmt.Fprintf(out, " logical=%d allocated=%d", f.LogicalBytes, f.AllocatedBytes)
 		}
-		if candidate.Reclaimable == nil {
-			fmt.Fprint(out, " reclaim=unknown")
+		if candidate.Reclaim.State == storage.ReclaimEstimated {
+			fmt.Fprintf(out, " reclaim=estimated %d..%d (%s)", *candidate.Reclaim.MinBytes, *candidate.Reclaim.MaxBytes, candidate.Reclaim.Basis)
 		} else {
-			fmt.Fprintf(out, " reclaim=%d..%d (%s)", candidate.Reclaimable.MinBytes, candidate.Reclaimable.MaxBytes, candidate.Reclaimable.Basis)
+			fmt.Fprintf(out, " reclaim=%s (%s)", candidate.Reclaim.State, candidate.Reclaim.Basis)
 		}
 		fmt.Fprintln(out)
 		for _, note := range f.Notes {
@@ -60,6 +61,9 @@ func runStorageDiscovery(cmd *cobra.Command, jsonOutput bool) error {
 	}
 	if omitted > 0 {
 		fmt.Fprintf(out, "  (%d missing candidates omitted; use --json for all states)\n", omitted)
+	}
+	for _, exclusion := range report.PolicyExclusions {
+		fmt.Fprintln(out, "Excluded:", exclusion)
 	}
 	for _, note := range report.CoverageNotes {
 		fmt.Fprintln(out, "Note:", note)

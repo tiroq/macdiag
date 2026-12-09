@@ -2,6 +2,8 @@ package storage
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -25,24 +27,86 @@ type Rule struct {
 }
 
 type Candidate struct {
+	ID                    string    `json:"candidate_id"`
 	Rule                  Rule      `json:"rule"`
 	Path                  string    `json:"path"`
 	Footprint             Footprint `json:"footprint"`
-	Reclaimable           *Estimate `json:"estimated_reclaimable"`
+	Reclaim               Estimate  `json:"reclaim"`
 	PreconditionsVerified bool      `json:"preconditions_verified"`
 	ExecutionAllowed      bool      `json:"execution_allowed"`
 }
 
 type Report struct {
-	SchemaVersion int         `json:"schema_version"`
-	GeneratedAt   time.Time   `json:"generated_at"`
-	APFS          APFSReport  `json:"apfs"`
-	Candidates    []Candidate `json:"candidates"`
-	CoverageNotes []string    `json:"coverage_notes"`
+	SchemaVersion    int         `json:"schema_version"`
+	GeneratedAt      time.Time   `json:"generated_at"`
+	DiscoveryState   State       `json:"discovery_state"`
+	APFS             APFSReport  `json:"apfs"`
+	Candidates       []Candidate `json:"candidates"`
+	PolicyExclusions []string    `json:"policy_exclusions,omitempty"`
+	CoverageNotes    []string    `json:"coverage_notes"`
 }
 
 func rule(id, product, category, path string, risk Risk, method string, conditions ...string) Rule {
 	return Rule{ID: id, Version: 1, Product: product, Category: category, PathTemplate: path, Risk: risk, Method: method, Preconditions: conditions, MetadataOnly: true}
+}
+
+// candidateID is derived from the reusable rule id and the home-relative path
+// template, so it stays stable across scans and machines without exposing the
+// user's home path. Distinct templates (profiles, leaves, discovery roots)
+// yield distinct bases.
+func candidateID(r Rule) string {
+	sum := sha256.Sum256([]byte(r.ID + "\x00" + r.PathTemplate))
+	return r.ID + "-" + hex.EncodeToString(sum[:8])
+}
+
+// candidateIDs guarantees uniqueness within a report if two discovered
+// candidates share a base identity. Assignment is deterministic for a given
+// discovery order.
+type candidateIDs map[string]struct{}
+
+func (seen candidateIDs) allocate(base string) string {
+	id := base
+	for n := 2; ; n++ {
+		if _, exists := seen[id]; !exists {
+			seen[id] = struct{}{}
+			return id
+		}
+		id = fmt.Sprintf("%s.%d", base, n)
+	}
+}
+
+// discoveryState distinguishes an absent optional product (Missing) from
+// incomplete coverage. Cancellation, permission errors, timeouts and budget
+// exhaustion never produce a complete state.
+func discoveryState(states []State, cancelled bool) State {
+	if len(states) == 0 {
+		return Unknown
+	}
+	complete, incomplete, unknown := 0, 0, 0
+	for _, s := range states {
+		switch s {
+		case Complete:
+			complete++
+		case Missing, Skipped:
+		case Unknown:
+			unknown++
+		default:
+			incomplete++
+		}
+	}
+	if cancelled {
+		if complete == 0 && incomplete == 0 {
+			return Unknown
+		}
+		incomplete++
+	}
+	if incomplete > 0 || (unknown > 0 && complete > 0) {
+		return Partial
+	}
+	if unknown > 0 {
+		return Unknown
+	}
+	return Complete
 }
 
 // Registry is a discovery allowlist, not an execution allowlist. Methods are
@@ -141,20 +205,17 @@ func profileRules(home string) ([]Rule, []string) {
 	return rules, notes
 }
 
-func Analyze(ctx context.Context, home string) Report {
-	r := Report{SchemaVersion: SchemaVersion, GeneratedAt: time.Now().UTC(), APFS: ReadAPFS(ctx), Candidates: []Candidate{},
-		CoverageNotes: []string{"Metadata-only discovery; no cleanup performed. Not a whole-machine inventory.", "Per-candidate bytes are not additive: APFS clones, hardlinks, overlaps and snapshots can retain extents.", "Conditional-safe rules require independent precondition checks; no action is authorized.", "Cloud provider trees are not traversed. Reduced allocation does not prove sparseness.", "Docker daemon contents, purgeable bytes, snapshot-exclusive extents and deleted-open files are not measured."}}
-	if !filepath.IsAbs(home) || filepath.Clean(home) == "/" {
-		r.CoverageNotes = append(r.CoverageNotes, "invalid or missing home directory; discovery skipped")
-		return r
-	}
-	profiles, notes := profileRules(home)
-	r.CoverageNotes = append(r.CoverageNotes, notes...)
-	for _, rule := range append(Registry(), profiles...) {
+func discover(ctx context.Context, home string, rules []Rule) ([]Candidate, []State, []string) {
+	ids := candidateIDs{}
+	candidates := make([]Candidate, 0, len(rules))
+	states := make([]State, 0, len(rules))
+	var exclusions []string
+	for _, rule := range rules {
 		path := resolve(home, rule.PathTemplate)
 		f := Footprint{State: Skipped, Notes: []string{"excluded from recursive scan by policy"}}
 		switch rule.ID {
 		case "cloud.storage", "system.vm", "system.preboot", "system.assets":
+			exclusions = append(exclusions, rule.ID+": recursive discovery excluded by policy")
 		default:
 			if ctx.Err() != nil {
 				f = Footprint{State: Unknown, Notes: []string{ctx.Err().Error()}}
@@ -162,7 +223,27 @@ func Analyze(ctx context.Context, home string) Report {
 				f = ScanWithBudget(ctx, path)
 			}
 		}
-		r.Candidates = append(r.Candidates, Candidate{Rule: rule, Path: path, Footprint: f, Reclaimable: estimate(rule.Risk, f)})
+		candidates = append(candidates, Candidate{ID: ids.allocate(candidateID(rule)), Rule: rule, Path: path, Footprint: f, Reclaim: estimate(rule.Risk, f)})
+		states = append(states, f.State)
 	}
+	return candidates, states, exclusions
+}
+
+func Analyze(ctx context.Context, home string) Report {
+	r := Report{SchemaVersion: SchemaVersion, GeneratedAt: time.Now().UTC(), Candidates: []Candidate{},
+		CoverageNotes: []string{"Metadata-only discovery; no cleanup performed. Not a whole-machine inventory.", "Per-candidate bytes are not additive: APFS clones, hardlinks, overlaps and snapshots can retain extents.", "Conditional-safe rules require independent precondition checks; no action is authorized.", "Cloud provider trees are not traversed. Reduced allocation does not prove sparseness.", "Docker daemon contents, purgeable bytes, snapshot-exclusive extents and deleted-open files are not measured."}}
+	if !filepath.IsAbs(home) || filepath.Clean(home) == "/" {
+		r.DiscoveryState = Unknown
+		r.CoverageNotes = append(r.CoverageNotes, "invalid or missing home directory; discovery skipped")
+		return r
+	}
+	r.APFS = ReadAPFS(ctx)
+	profiles, notes := profileRules(home)
+	r.CoverageNotes = append(r.CoverageNotes, notes...)
+	candidates, states, exclusions := discover(ctx, home, append(Registry(), profiles...))
+	r.Candidates = candidates
+	r.PolicyExclusions = exclusions
+	states = append(states, r.APFS.State)
+	r.DiscoveryState = discoveryState(states, ctx.Err() != nil)
 	return r
 }
