@@ -1,0 +1,744 @@
+package native
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"reflect"
+	"sort"
+	"strings"
+	"syscall"
+	"testing"
+	"time"
+)
+
+type brewFixture struct {
+	root   string
+	prefix string
+	cellar string
+	repo   string
+	cache  string
+	brew   string
+}
+
+func newBrewFixture(t *testing.T, name string) *brewFixture {
+	t.Helper()
+	root := t.TempDir()
+	f := &brewFixture{
+		root:   root,
+		prefix: filepath.Join(root, name),
+		cellar: filepath.Join(root, name, "Cellar"),
+		repo:   filepath.Join(root, name, "Homebrew"),
+		cache:  filepath.Join(root, "cache-"+name),
+	}
+	f.brew = filepath.Join(f.prefix, "bin", "brew")
+	for _, dir := range []string{filepath.Dir(f.brew), f.cellar, f.repo, f.cache} {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatalf("mkdir %s: %v", dir, err)
+		}
+	}
+	if err := os.WriteFile(f.brew, []byte("#!/bin/sh\nexit 1\n"), 0o755); err != nil {
+		t.Fatalf("write brew: %v", err)
+	}
+	return f
+}
+
+func (f *brewFixture) cacheFile(t *testing.T, name string, size int) string {
+	t.Helper()
+	path := filepath.Join(f.cache, name)
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatalf("mkdir cache parent: %v", err)
+	}
+	if err := os.WriteFile(path, make([]byte, size), 0o644); err != nil {
+		t.Fatalf("write cache file: %v", err)
+	}
+	return path
+}
+
+type fakeBrewCommands struct {
+	fixtures   map[string]*brewFixture
+	versions   map[string]string
+	failArg    map[string]error
+	timeoutArg map[string]bool
+	calls      []string
+}
+
+func newFakeBrew(fixtures ...*brewFixture) *fakeBrewCommands {
+	fake := &fakeBrewCommands{
+		fixtures:   make(map[string]*brewFixture),
+		versions:   make(map[string]string),
+		failArg:    make(map[string]error),
+		timeoutArg: make(map[string]bool),
+	}
+	for _, fixture := range fixtures {
+		fake.fixtures[fixture.brew] = fixture
+		fake.versions[fixture.brew] = "7.0.19"
+		if resolved, err := filepath.EvalSymlinks(fixture.brew); err == nil {
+			fake.fixtures[resolved] = fixture
+			fake.versions[resolved] = "7.0.19"
+		}
+	}
+	return fake
+}
+
+func (f *fakeBrewCommands) setVersion(brew, version string) {
+	f.versions[brew] = version
+	if resolved, err := filepath.EvalSymlinks(brew); err == nil {
+		f.versions[resolved] = version
+	}
+}
+
+func (f *fakeBrewCommands) run(ctx context.Context, executable string, args ...string) ([]byte, error) {
+	arg := strings.Join(args, " ")
+	f.calls = append(f.calls, executable+" "+arg)
+	if f.timeoutArg[arg] {
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}
+	if err := f.failArg[arg]; err != nil {
+		return []byte("native failure"), err
+	}
+	fixture, ok := f.fixtures[executable]
+	if !ok {
+		return nil, fmt.Errorf("unexpected executable %s", executable)
+	}
+	switch arg {
+	case "--prefix":
+		return []byte(fixture.prefix + "\n"), nil
+	case "--cellar":
+		return []byte(fixture.cellar + "\n"), nil
+	case "--repository":
+		return []byte(fixture.repo + "\n"), nil
+	case "--cache":
+		return []byte(fixture.cache + "\n"), nil
+	case "--version":
+		return []byte("Homebrew " + f.versions[executable] + "\nHomebrew/homebrew-core (git revision)\n"), nil
+	default:
+		return nil, fmt.Errorf("unexpected argument %q", arg)
+	}
+}
+
+func adapterFor(t *testing.T, fake *fakeBrewCommands, fixtures ...*brewFixture) *HomebrewAdapter {
+	t.Helper()
+	paths := make([]string, 0, len(fixtures))
+	for _, fixture := range fixtures {
+		paths = append(paths, fixture.brew)
+	}
+	return NewHomebrewAdapter(Options{
+		BrewPaths:      paths,
+		Command:        fake.run,
+		CommandTimeout: 200 * time.Millisecond,
+		MaxEntries:     10000,
+		Now:            func() time.Time { return time.Unix(1700000000, 0) },
+	})
+}
+
+func proposalsByRule(report Report, rule string) []CleanupProposal {
+	var matches []CleanupProposal
+	for _, proposal := range report.Proposals {
+		if proposal.RuleID == rule {
+			matches = append(matches, proposal)
+		}
+	}
+	return matches
+}
+
+func TestHomebrewMultipleInstallationsAndConfiguredCache(t *testing.T) {
+	intel := newBrewFixture(t, "intel")
+	arm := newBrewFixture(t, "arm")
+	intel.cacheFile(t, "alpha--1.0.tar.gz", 4096)
+	arm.cacheFile(t, "beta--2.0.bottle.tar.gz", 8192)
+	intelFile := filepath.Join(intel.cellar, "alpha", "1.0", "bin", "alpha")
+	if err := os.MkdirAll(filepath.Dir(intelFile), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(intelFile, make([]byte, 1234), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	fake := newFakeBrew(intel, arm)
+	report := adapterFor(t, fake, intel, arm).Scan(context.Background())
+
+	if report.State != StateDetected {
+		t.Fatalf("report state = %s, want detected; blockers=%v", report.State, report.Blockers)
+	}
+	if len(report.Installations) != 2 {
+		t.Fatalf("installations = %d, want 2", len(report.Installations))
+	}
+	for _, installation := range report.Installations {
+		if installation.CacheRoot == installation.Prefix {
+			t.Fatalf("cache was not taken from configured brew --cache: %+v", installation)
+		}
+		if installation.CacheState != StateDetected {
+			t.Fatalf("cache state = %s, blockers=%v", installation.CacheState, installation.Blockers)
+		}
+		var cacheEvidence string
+		for _, evidence := range installation.Evidence {
+			if evidence.Key == "cache_root" {
+				cacheEvidence = evidence.Value
+			}
+		}
+		if cacheEvidence == "" || cacheEvidence != installation.CacheRoot {
+			t.Fatalf("cache root evidence = %q, want %q", cacheEvidence, installation.CacheRoot)
+		}
+	}
+	if len(report.ProtectedRoots) != 2 {
+		t.Fatalf("protected roots = %v, want both Cellars", report.ProtectedRoots)
+	}
+	artifacts := proposalsByRule(report, ruleCacheArtifact)
+	if len(artifacts) != 2 {
+		t.Fatalf("artifact proposals = %d, want 2", len(artifacts))
+	}
+	for _, proposal := range artifacts {
+		if strings.HasPrefix(proposal.Target.Path, intel.cellar) || strings.HasPrefix(proposal.Target.Path, arm.cellar) {
+			t.Fatalf("Cellar content entered proposals: %+v", proposal)
+		}
+		if proposal.ExecutionAllowed {
+			t.Fatal("proposal unexpectedly executable")
+		}
+	}
+	if report.Preview.State != PreviewUnknown {
+		t.Fatalf("preview state = %s, want unknown", report.Preview.State)
+	}
+}
+
+func TestHomebrewSymlinkEscapesAreNotFollowed(t *testing.T) {
+	fixture := newBrewFixture(t, "intel")
+	fixture.cacheFile(t, "inside.tar.gz", 1024)
+	outside := filepath.Join(fixture.root, "outside")
+	if err := os.MkdirAll(outside, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	secret := filepath.Join(outside, "secret.bin")
+	if err := os.WriteFile(secret, make([]byte, 16384), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("../outside", filepath.Join(fixture.cache, "escape")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("inside.tar.gz", filepath.Join(fixture.cache, "internal-link")); err != nil {
+		t.Fatal(err)
+	}
+
+	report := adapterFor(t, newFakeBrew(fixture), fixture).Scan(context.Background())
+	if len(proposalsByRule(report, ruleCacheArtifact)) != 1 {
+		t.Fatalf("regular artifact count wrong: %+v", report.Proposals)
+	}
+	symlinks := proposalsByRule(report, ruleCacheSymlink)
+	if len(symlinks) != 2 {
+		t.Fatalf("symlink proposals = %d, want 2", len(symlinks))
+	}
+	escaped := 0
+	for _, proposal := range symlinks {
+		if proposal.ExecutionAllowed || proposal.OperationType != OperationNone {
+			t.Fatalf("symlink was treated as removable: %+v", proposal)
+		}
+		if strings.Contains(proposal.BlockedReason, "escapes the canonical cache root") {
+			escaped++
+		}
+		if proposal.Target.Path == secret {
+			t.Fatal("outside target was followed into inventory")
+		}
+	}
+	if escaped != 1 {
+		t.Fatalf("escape classification count = %d, want 1", escaped)
+	}
+	unknownEscapes := 0
+	for _, object := range report.UnknownObjects {
+		if object.RelativePath == "escape" && strings.Contains(object.Reason, "escapes") {
+			unknownEscapes++
+		}
+	}
+	if unknownEscapes != 1 {
+		t.Fatalf("unknown escape objects = %d, want 1", unknownEscapes)
+	}
+}
+
+func TestHomebrewHardlinksCountOnce(t *testing.T) {
+	fixture := newBrewFixture(t, "intel")
+	first := fixture.cacheFile(t, "a--1.0.tar.gz", 8192)
+	if err := os.Link(first, filepath.Join(fixture.cache, "b--1.0.tar.gz")); err != nil {
+		t.Fatal(err)
+	}
+
+	report := adapterFor(t, newFakeBrew(fixture), fixture).Scan(context.Background())
+	artifacts := proposalsByRule(report, ruleCacheArtifact)
+	if len(artifacts) != 2 {
+		t.Fatalf("artifact proposals = %d, want 2", len(artifacts))
+	}
+	var sum uint64
+	for _, proposal := range artifacts {
+		sum += proposal.ObservedAllocatedBytes
+		if proposal.Reclaim.State != "unknown" {
+			t.Fatalf("hardlinked file got a reclaim estimate: %+v", proposal.Reclaim)
+		}
+		if !strings.Contains(proposal.Reclaim.Basis, "multiply-linked") {
+			t.Fatalf("hardlink basis missing: %q", proposal.Reclaim.Basis)
+		}
+	}
+	if sum == 0 {
+		t.Fatal("observed allocated bytes were not counted for the hardlink pair")
+	}
+	if sum != artifacts[0].ObservedAllocatedBytes {
+		t.Fatalf("hardlink allocated bytes counted more than once: %d vs %d", sum, artifacts[0].ObservedAllocatedBytes)
+	}
+}
+
+func TestHomebrewUnknownObjectsAreExplicit(t *testing.T) {
+	fixture := newBrewFixture(t, "intel")
+	fifo := filepath.Join(fixture.cache, "strange.pipe")
+	if err := syscall.Mkfifo(fifo, 0o644); err != nil {
+		t.Fatalf("mkfifo: %v", err)
+	}
+
+	report := adapterFor(t, newFakeBrew(fixture), fixture).Scan(context.Background())
+	unknown := proposalsByRule(report, ruleCacheUnknown)
+	if len(unknown) != 1 {
+		t.Fatalf("unknown proposals = %d, want 1", len(unknown))
+	}
+	if unknown[0].Risk != RiskUnknown || unknown[0].OperationType != OperationNone {
+		t.Fatalf("unknown object was classified as removable: %+v", unknown[0])
+	}
+	if len(report.UnknownObjects) != 1 || report.UnknownObjects[0].Kind != "unknown" {
+		t.Fatalf("unknown objects not reported: %+v", report.UnknownObjects)
+	}
+}
+
+func TestHomebrewActiveTransactionsBlockProposals(t *testing.T) {
+	fixture := newBrewFixture(t, "intel")
+	fixture.cacheFile(t, "ok--1.0.tar.gz", 1024)
+	fixture.cacheFile(t, "pending--2.0.tar.gz.incomplete", 512)
+	fixture.cacheFile(t, "locked--3.0.tar.gz.lock", 1)
+
+	report := adapterFor(t, newFakeBrew(fixture), fixture).Scan(context.Background())
+	if len(report.Installations) != 1 || !report.Installations[0].ActiveTransactions {
+		t.Fatalf("active transaction not detected: %+v", report.Installations)
+	}
+	if len(proposalsByRule(report, ruleIncompleteDownload)) != 1 {
+		t.Fatal("incomplete download not classified")
+	}
+	if len(proposalsByRule(report, ruleCacheLock)) != 1 {
+		t.Fatal("lock file not classified")
+	}
+	for _, proposal := range report.Proposals {
+		if proposal.ExecutionAllowed || proposal.PreconditionsVerified {
+			t.Fatalf("proposal passed protection during active transaction: %+v", proposal)
+		}
+		if !strings.Contains(proposal.BlockedReason, "active package transaction") {
+			t.Fatalf("blocked reason missing transaction evidence: %q", proposal.BlockedReason)
+		}
+	}
+}
+
+func TestHomebrewUnsupportedVersionNeverUsesPreview(t *testing.T) {
+	fixture := newBrewFixture(t, "intel")
+	fixture.cacheFile(t, "alpha--1.0.tar.gz", 1024)
+	fake := newFakeBrew(fixture)
+	fake.setVersion(fixture.brew, "3.6.0")
+
+	report := adapterFor(t, fake, fixture).Scan(context.Background())
+	if report.State != StateUnsupported {
+		t.Fatalf("report state = %s, want unsupported", report.State)
+	}
+	if report.Preview.State != PreviewUnsupported {
+		t.Fatalf("preview state = %s, want unsupported", report.Preview.State)
+	}
+	for _, proposal := range report.Proposals {
+		if proposal.ExecutionAllowed {
+			t.Fatal("unsupported version produced executable proposal")
+		}
+		if !strings.Contains(proposal.BlockedReason, "unsupported") {
+			t.Fatalf("unsupported version not in blocked reason: %q", proposal.BlockedReason)
+		}
+	}
+	for _, call := range fake.calls {
+		if strings.Contains(call, "cleanup") {
+			t.Fatalf("preview command was executed: %s", call)
+		}
+	}
+}
+
+func TestHomebrewMixedSupportedAndUnsupportedInstallationsIsPartial(t *testing.T) {
+	supported := newBrewFixture(t, "intel")
+	unsupported := newBrewFixture(t, "arm")
+	supported.cacheFile(t, "alpha--1.0.tar.gz", 512)
+	unsupported.cacheFile(t, "beta--2.0.tar.gz", 512)
+	fake := newFakeBrew(supported, unsupported)
+	fake.setVersion(unsupported.brew, "3.6.0")
+
+	report := adapterFor(t, fake, supported, unsupported).Scan(context.Background())
+	if report.State != StatePartial {
+		t.Fatalf("mixed report state = %s, want partial", report.State)
+	}
+	if len(report.Installations) != 2 {
+		t.Fatalf("installations = %d, want 2", len(report.Installations))
+	}
+}
+
+func TestHomebrewDuplicatePrefixIsAmbiguous(t *testing.T) {
+	fixture := newBrewFixture(t, "intel")
+	alt := filepath.Join(fixture.prefix, "bin", "brew-alt")
+	if err := os.WriteFile(alt, []byte("#!/bin/sh\nexit 1\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	fake := newFakeBrew(fixture)
+	fake.fixtures[alt] = fixture
+	fake.versions[alt] = "7.0.19"
+	if resolved, err := filepath.EvalSymlinks(alt); err == nil {
+		fake.fixtures[resolved] = fixture
+		fake.versions[resolved] = "7.0.19"
+	}
+	adapter := NewHomebrewAdapter(Options{
+		BrewPaths: []string{fixture.brew, alt}, Command: fake.run,
+		CommandTimeout: time.Second, MaxEntries: 100,
+	})
+	report := adapter.Scan(context.Background())
+	if len(report.Installations) != 2 {
+		t.Fatalf("installations = %d, want 2", len(report.Installations))
+	}
+	for _, installation := range report.Installations {
+		if installation.State != StateAmbiguous {
+			t.Fatalf("state = %s, want ambiguous; blockers=%v", installation.State, installation.Blockers)
+		}
+	}
+	if report.State != StateAmbiguous {
+		t.Fatalf("report state = %s, want ambiguous", report.State)
+	}
+}
+
+func TestHomebrewCommandFailureAndTimeout(t *testing.T) {
+	t.Run("version failure", func(t *testing.T) {
+		fixture := newBrewFixture(t, "intel")
+		fixture.cacheFile(t, "alpha--1.0.tar.gz", 1024)
+		fake := newFakeBrew(fixture)
+		fake.failArg["--version"] = errors.New("brew failed")
+		report := adapterFor(t, fake, fixture).Scan(context.Background())
+		if report.State != StateUnknown {
+			t.Fatalf("report state = %s, want unknown", report.State)
+		}
+		for _, proposal := range report.Proposals {
+			if !strings.Contains(proposal.BlockedReason, "installation state is unknown") {
+				t.Fatalf("failure not propagated to proposal: %q", proposal.BlockedReason)
+			}
+		}
+	})
+
+	t.Run("prefix failure", func(t *testing.T) {
+		fixture := newBrewFixture(t, "intel")
+		fixture.cacheFile(t, "alpha--1.0.tar.gz", 1024)
+		fake := newFakeBrew(fixture)
+		fake.failArg["--prefix"] = errors.New("boom")
+		report := adapterFor(t, fake, fixture).Scan(context.Background())
+		if len(report.Proposals) != 0 {
+			t.Fatalf("proposals = %d, want 0 after detection failure", len(report.Proposals))
+		}
+		if report.State != StateUnknown {
+			t.Fatalf("report state = %s, want unknown", report.State)
+		}
+	})
+
+	t.Run("timeout", func(t *testing.T) {
+		fixture := newBrewFixture(t, "intel")
+		fake := newFakeBrew(fixture)
+		fake.timeoutArg["--prefix"] = true
+		adapter := NewHomebrewAdapter(Options{
+			BrewPaths:      []string{fixture.brew},
+			Command:        fake.run,
+			CommandTimeout: 20 * time.Millisecond,
+			MaxEntries:     100,
+		})
+		start := time.Now()
+		report := adapter.Scan(context.Background())
+		if elapsed := time.Since(start); elapsed > 2*time.Second {
+			t.Fatalf("timeout was not enforced: %s", elapsed)
+		}
+		if len(report.Installations) != 1 || report.Installations[0].State != StateUnknown {
+			t.Fatalf("timeout state wrong: %+v", report.Installations)
+		}
+		if !strings.Contains(strings.Join(report.Installations[0].Blockers, " "), "timed out") {
+			t.Fatalf("timeout blocker missing: %v", report.Installations[0].Blockers)
+		}
+	})
+}
+
+func TestHomebrewIncompleteInventoryIsPartial(t *testing.T) {
+	fixture := newBrewFixture(t, "intel")
+	fixture.cacheFile(t, "readable--1.0.tar.gz", 1024)
+	locked := filepath.Join(fixture.cache, "locked-dir")
+	if err := os.MkdirAll(locked, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	fixture.cacheFile(t, "locked-dir/hidden.tar.gz", 2048)
+	if err := os.Chmod(locked, 0o000); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(locked, 0o755) })
+
+	fake := newFakeBrew(fixture)
+	adapter := NewHomebrewAdapter(Options{
+		BrewPaths: []string{fixture.brew}, Command: fake.run,
+		CommandTimeout: time.Second, MaxEntries: 10000,
+	})
+	report := adapter.Scan(context.Background())
+	if os.Geteuid() != 0 {
+		if report.State != StatePartial {
+			t.Fatalf("report state = %s, want partial; notes=%v", report.State, report.Blockers)
+		}
+		if len(proposalsByRule(report, ruleCacheArtifact)) != 1 {
+			t.Fatalf("readable artifact lost on partial inventory: %+v", report.Proposals)
+		}
+	}
+
+	budgetFake := newFakeBrew(fixture)
+	budget := NewHomebrewAdapter(Options{
+		BrewPaths: []string{fixture.brew}, Command: budgetFake.run,
+		CommandTimeout: time.Second, MaxEntries: 1,
+	})
+	budgetReport := budget.Scan(context.Background())
+	if budgetReport.State != StatePartial {
+		t.Fatalf("budget state = %s, want partial", budgetReport.State)
+	}
+}
+
+func TestHomebrewProtectedCellarAndUnsafeCacheRoots(t *testing.T) {
+	t.Run("cache equals cellar", func(t *testing.T) {
+		fixture := newBrewFixture(t, "intel")
+		installed := filepath.Join(fixture.cellar, "pkg", "1.0", "bin", "pkg")
+		if err := os.MkdirAll(filepath.Dir(installed), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(installed, make([]byte, 4096), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		fixture.cache = fixture.cellar
+		report := adapterFor(t, newFakeBrew(fixture), fixture).Scan(context.Background())
+		if len(report.Installations) != 1 || report.Installations[0].CacheState != StateUnsupported {
+			t.Fatalf("unsafe cache root not rejected: %+v", report.Installations)
+		}
+		if len(report.Proposals) != 0 {
+			t.Fatalf("protected Cellar produced proposals: %+v", report.Proposals)
+		}
+		if len(report.ProtectedRoots) != 1 || report.ProtectedRoots[0] != fixture.cellar {
+			t.Fatalf("Cellar not recorded as protected: %v", report.ProtectedRoots)
+		}
+	})
+
+	t.Run("cache root symlink", func(t *testing.T) {
+		fixture := newBrewFixture(t, "intel")
+		target := fixture.cache
+		link := filepath.Join(fixture.root, "cache-link")
+		if err := os.Symlink(target, link); err != nil {
+			t.Fatal(err)
+		}
+		fixture.cache = link
+		report := adapterFor(t, newFakeBrew(fixture), fixture).Scan(context.Background())
+		if report.Installations[0].CacheState != StateAmbiguous {
+			t.Fatalf("cache symlink state = %s, want ambiguous", report.Installations[0].CacheState)
+		}
+		if len(report.Proposals) != 0 {
+			t.Fatalf("cache symlink produced proposals: %+v", report.Proposals)
+		}
+	})
+
+	t.Run("missing cache", func(t *testing.T) {
+		fixture := newBrewFixture(t, "intel")
+		fixture.cache = filepath.Join(fixture.root, "absent-cache")
+		report := adapterFor(t, newFakeBrew(fixture), fixture).Scan(context.Background())
+		if report.Installations[0].CacheState != StateMissing {
+			t.Fatalf("missing cache state = %s", report.Installations[0].CacheState)
+		}
+		if len(report.Proposals) != 0 {
+			t.Fatalf("missing cache produced proposals: %+v", report.Proposals)
+		}
+	})
+}
+
+type fileState struct {
+	Mode       os.FileMode
+	Size       int64
+	ModTime    int64
+	Inode      uint64
+	LinkTarget string
+}
+
+func snapshotTree(t *testing.T, root string) map[string]fileState {
+	t.Helper()
+	snapshot := make(map[string]fileState)
+	err := filepath.WalkDir(root, func(path string, entry os.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		info, err := entry.Info()
+		if err != nil {
+			return err
+		}
+		rel, err := filepath.Rel(root, path)
+		if err != nil {
+			return err
+		}
+		state := fileState{Mode: info.Mode(), Size: info.Size(), ModTime: info.ModTime().UnixNano()}
+		if stat, ok := info.Sys().(*syscall.Stat_t); ok {
+			state.Inode = uint64(stat.Ino)
+		}
+		if info.Mode()&os.ModeSymlink != 0 {
+			state.LinkTarget, _ = os.Readlink(path)
+		}
+		snapshot[rel] = state
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("snapshot: %v", err)
+	}
+	return snapshot
+}
+
+func TestHomebrewDiscoveryIsZeroMutation(t *testing.T) {
+	fixture := newBrewFixture(t, "intel")
+	fixture.cacheFile(t, "alpha--1.0.tar.gz", 4096)
+	fixture.cacheFile(t, "pending--2.0.tar.gz.incomplete", 512)
+	if err := os.Symlink("alpha--1.0.tar.gz", filepath.Join(fixture.cache, "alias")); err != nil {
+		t.Fatal(err)
+	}
+	before := snapshotTree(t, fixture.root)
+	fake := newFakeBrew(fixture)
+
+	first := adapterFor(t, fake, fixture).Scan(context.Background())
+	second := adapterFor(t, fake, fixture).Scan(context.Background())
+	after := snapshotTree(t, fixture.root)
+
+	if !reflect.DeepEqual(before, after) {
+		t.Fatalf("discovery mutated the cache tree\nbefore=%v\nafter=%v", before, after)
+	}
+	for _, call := range fake.calls {
+		for _, forbidden := range []string{"cleanup", "autoremove", "prune", "install", "update"} {
+			if strings.Contains(call, forbidden) {
+				t.Fatalf("forbidden native command executed: %s", call)
+			}
+		}
+	}
+	if first.Installations[0].CacheCanonicalRoot != second.Installations[0].CacheCanonicalRoot {
+		t.Fatal("canonical cache root unstable")
+	}
+}
+
+func TestProposalContractAndStableIDs(t *testing.T) {
+	fixture := newBrewFixture(t, "intel")
+	path := fixture.cacheFile(t, "alpha--1.0.tar.gz", 4096)
+	fake := newFakeBrew(fixture)
+	report := adapterFor(t, fake, fixture).Scan(context.Background())
+
+	artifacts := proposalsByRule(report, ruleCacheArtifact)
+	if len(artifacts) != 1 {
+		t.Fatalf("artifact proposals = %d, want 1", len(artifacts))
+	}
+	proposal := artifacts[0]
+	if proposal.ProposalID == "" || proposal.CandidateID == "" || proposal.AdapterID != HomebrewAdapterID || proposal.AdapterVersion != HomebrewAdapterVersion {
+		t.Fatalf("identity fields missing: %+v", proposal)
+	}
+	if proposal.OperationType != OperationRemoveCacheArtifact || proposal.Risk != RiskCacheArtifact {
+		t.Fatalf("classification wrong: %+v", proposal)
+	}
+	canonical, err := filepath.EvalSymlinks(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if proposal.Target.Path != canonical || proposal.Target.RelativePath != "alpha--1.0.tar.gz" || proposal.Target.Inode == 0 {
+		t.Fatalf("target identity incomplete: %+v", proposal.Target)
+	}
+	info, err := os.Lstat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stat := info.Sys().(*syscall.Stat_t)
+	expected, _ := allocatedBytes(stat.Blocks)
+	if proposal.ObservedAllocatedBytes != expected {
+		t.Fatalf("observed allocated = %d, want %d", proposal.ObservedAllocatedBytes, expected)
+	}
+	if proposal.Reclaim.State != "estimated" || proposal.Reclaim.MinBytes == nil || *proposal.Reclaim.MinBytes != 0 || proposal.Reclaim.MaxBytes == nil || *proposal.Reclaim.MaxBytes != expected {
+		t.Fatalf("reclaim estimate wrong: %+v", proposal.Reclaim)
+	}
+	if len(proposal.Preconditions) == 0 || proposal.PreconditionsVerified {
+		t.Fatalf("preconditions must exist and stay unverified: %+v", proposal)
+	}
+	if proposal.VerificationState != VerificationUnverified {
+		t.Fatalf("verification state = %s", proposal.VerificationState)
+	}
+	if proposal.BlockedReason == "" || proposal.ExecutionAllowed {
+		t.Fatalf("proposal is not blocked: %+v", proposal)
+	}
+	if len(proposal.Evidence) == 0 {
+		t.Fatal("proposal has no evidence")
+	}
+	if strings.Contains(proposal.ProposalID+proposal.CandidateID, fixture.root) {
+		t.Fatal("stable ID leaked a machine path")
+	}
+
+	second := adapterFor(t, newFakeBrew(fixture), fixture).Scan(context.Background())
+	secondArtifact := proposalsByRule(second, ruleCacheArtifact)[0]
+	if proposal.ProposalID != secondArtifact.ProposalID || proposal.CandidateID != secondArtifact.CandidateID {
+		t.Fatalf("IDs are not stable: %q/%q vs %q/%q",
+			proposal.ProposalID, proposal.CandidateID, secondArtifact.ProposalID, secondArtifact.CandidateID)
+	}
+}
+
+func TestHomebrewMissingInstallation(t *testing.T) {
+	root := t.TempDir()
+	adapter := NewHomebrewAdapter(Options{
+		BrewPaths: []string{filepath.Join(root, "absent", "bin", "brew")},
+		Command: func(context.Context, string, ...string) ([]byte, error) {
+			t.Fatal("command must not run for missing installation")
+			return nil, nil
+		},
+	})
+	report := adapter.Scan(context.Background())
+	if report.State != StateMissing {
+		t.Fatalf("state = %s, want missing", report.State)
+	}
+	if len(report.Installations) != 0 || len(report.Proposals) != 0 {
+		t.Fatalf("missing installation produced data: %+v", report)
+	}
+}
+
+func TestParseBrewVersion(t *testing.T) {
+	tests := []struct {
+		input string
+		major int
+		ok    bool
+	}{
+		{"Homebrew 7.0.19-53-gf598d61", 7, true},
+		{"Homebrew 4.3.0\nHomebrew/homebrew-core", 4, true},
+		{"Homebrew 4.2.0-1", 4, true},
+		{"Homebrew", 0, false},
+		{"not homebrew 4.2.0", 0, false},
+		{"", 0, false},
+	}
+	for _, test := range tests {
+		major, ok := parseBrewVersion(test.input)
+		if major != test.major || ok != test.ok {
+			t.Errorf("parseBrewVersion(%q) = %d,%t want %d,%t", test.input, major, ok, test.major, test.ok)
+		}
+	}
+}
+
+func TestCacheEntriesSortedByReadDir(t *testing.T) {
+	// os.ReadDir guarantees sorted names; this guards deterministic proposal order.
+	fixture := newBrewFixture(t, "intel")
+	for _, name := range []string{"c--3.tar.gz", "a--1.tar.gz", "b--2.tar.gz"} {
+		fixture.cacheFile(t, name, 128)
+	}
+	report := adapterFor(t, newFakeBrew(fixture), fixture).Scan(context.Background())
+	var names []string
+	for _, proposal := range proposalsByRule(report, ruleCacheArtifact) {
+		names = append(names, proposal.Target.RelativePath)
+	}
+	sorted := append([]string{}, names...)
+	sort.Strings(sorted)
+	if !reflect.DeepEqual(names, sorted) {
+		t.Fatalf("proposal order = %v, want %v", names, sorted)
+	}
+	if strings.Join(names, ",") != "a--1.tar.gz,b--2.tar.gz,c--3.tar.gz" {
+		t.Fatalf("unexpected cache order: %v", names)
+	}
+}

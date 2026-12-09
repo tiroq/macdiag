@@ -162,6 +162,13 @@ Inspect storage safely (default `clean` is read-only):
 ./bin/macdiag clean --plan
 ```
 
+Read-only native product proposals (Homebrew cache-only, non-executable):
+
+```bash
+./bin/macdiag clean --proposals
+./bin/macdiag clean --proposals --json
+```
+
 Read-only disk usage analysis:
 
 ```bash
@@ -182,7 +189,8 @@ Legacy cleanup execution is temporarily disabled while a reviewed execution
 policy is designed. This is enforced in code, not by a confirmation prompt.
 
 - `macdiag clean` now performs read-only storage discovery, not cleanup.
-- `clean --plan`, `clean --analyze` and `analyze` remain read-only.
+- `clean --plan`, `clean --proposals`, `clean --analyze` and `analyze` remain
+  read-only.
 - `analyze --deep` is unchanged.
 - `--safe`, `--dev`, `--aggressive`, `--all`, `--docker`, `--ollama`,
   `--chrome`, `--brew`, `--xcode`, `--system`, `--yes` and `--dry-run` return
@@ -197,9 +205,10 @@ environments, browser site storage, cloud-synchronized data, Trash contents,
 system-managed snapshots and swap, and unknown filesystem objects.
 
 Discovery and path classification alone do not make deletion safe. No cleanup
-executor exists yet. See [docs/cleanup-safety.md](docs/cleanup-safety.md) for the
-policy, compatibility changes and deferred planner/authorization/executor
-boundaries.
+executor exists yet. Native proposals are always non-executable. See
+[docs/cleanup-safety.md](docs/cleanup-safety.md) for the policy and
+[docs/native-adapters.md](docs/native-adapters.md) for the adapter and proposal
+contract.
 
 ## Session Storage
 
