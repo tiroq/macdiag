@@ -1077,3 +1077,32 @@ func TestHomebrewDuplicateExecutableInventoriedOnce(t *testing.T) {
 		t.Fatalf("duplicate executable not reported: %v", report.Blockers)
 	}
 }
+
+func TestHomebrewCrossInstallationHardlinksCountedOnce(t *testing.T) {
+	first := newBrewFixture(t, "intel")
+	second := newBrewFixture(t, "arm")
+	firstFile := first.cacheFile(t, "alpha--1.0.tar.gz", 8192)
+	secondFile := filepath.Join(second.cache, "beta--2.0.tar.gz")
+	if err := os.Link(firstFile, secondFile); err != nil {
+		t.Fatal(err)
+	}
+
+	report := adapterFor(t, newFakeBrew(first, second), first, second).Scan(context.Background())
+	artifacts := proposalsByRule(report, ruleCacheArtifact)
+	if len(artifacts) != 2 {
+		t.Fatalf("artifact proposals = %d, want 2: %+v", len(artifacts), report.Proposals)
+	}
+	var sum, max uint64
+	for _, proposal := range artifacts {
+		sum += proposal.ObservedAllocatedBytes
+		if proposal.ObservedAllocatedBytes > max {
+			max = proposal.ObservedAllocatedBytes
+		}
+		if proposal.Reclaim.State != "unknown" {
+			t.Fatalf("hardlinked artifact got a reclaim estimate: %+v", proposal.Reclaim)
+		}
+	}
+	if max == 0 || sum != max {
+		t.Fatalf("cross-installation hardlink counted more than once: sum=%d max=%d", sum, max)
+	}
+}

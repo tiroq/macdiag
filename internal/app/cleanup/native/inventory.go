@@ -75,7 +75,10 @@ type cacheScan struct {
 // renamed after inventory, and a mount can appear below the root. Any future
 // executor must revalidate canonical path, device and inode immediately before
 // mutation instead of trusting these observations.
-func scanCache(ctx context.Context, root string, maxEntries uint64) cacheScan {
+//
+// seen is shared by every cache scan in one report so a hard link reachable
+// from two installations' cache roots is accounted once.
+func scanCache(ctx context.Context, root string, maxEntries uint64, seen map[inodeKey]struct{}) cacheScan {
 	scan := cacheScan{Root: root, State: StateDetected}
 	rootInfo, err := os.Lstat(root)
 	if err != nil {
@@ -90,7 +93,6 @@ func scanCache(ctx context.Context, root string, maxEntries uint64) cacheScan {
 		return scan
 	}
 	device := uint64(rootStat.Dev)
-	seen := make(map[inodeKey]struct{})
 	var entries uint64
 
 	markPartial := func(note string) {

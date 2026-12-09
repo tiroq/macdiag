@@ -99,7 +99,8 @@ Inventory:
   as unknown, using the Storage Discovery `SF_DATALESS` check;
 - never follows symlinks and classifies a link whose lexical target escapes the
   canonical root as an escape;
-- counts multiply-linked files once, marks their reclaim estimate unknown and
+- counts multiply-linked files once across every installation in the report,
+  marks their reclaim estimate unknown and
   keeps them blocked;
 - skips and reports device boundaries, unreadable directories and special
   files;

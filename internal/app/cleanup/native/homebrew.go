@@ -181,6 +181,7 @@ func (a *HomebrewAdapter) Scan(ctx context.Context) Report {
 	}
 
 	cacheOwners := make(map[string]int)
+	seenInodes := make(map[inodeKey]struct{})
 	for index := range report.Installations {
 		installation := &report.Installations[index]
 		// Unsupported, ambiguous and unverified installations never reach
@@ -209,7 +210,7 @@ func (a *HomebrewAdapter) Scan(ctx context.Context) Report {
 			continue
 		}
 		cacheOwners[canonical] = index
-		scan := scanCache(ctx, canonical, a.opts.MaxEntries)
+		scan := scanCache(ctx, canonical, a.opts.MaxEntries, seenInodes)
 		scans[index] = scan
 		installation.ActiveTransactions = scan.ActiveTransactions
 		if scan.State == StateUnknown || scan.State == StatePartial {
