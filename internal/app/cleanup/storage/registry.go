@@ -13,36 +13,36 @@ import (
 const SchemaVersion = 1
 
 type Rule struct {
-	ID string `json:"id"`
-	Version int `json:"version"`
-	Product string `json:"product"`
-	Category string `json:"category"`
-	PathTemplate string `json:"path_template"`
-	Risk Risk `json:"risk"`
-	Method string `json:"method"`
+	ID            string   `json:"id"`
+	Version       int      `json:"version"`
+	Product       string   `json:"product"`
+	Category      string   `json:"category"`
+	PathTemplate  string   `json:"path_template"`
+	Risk          Risk     `json:"risk"`
+	Method        string   `json:"method"`
 	Preconditions []string `json:"preconditions"`
-	MetadataOnly bool `json:"metadata_only"`
+	MetadataOnly  bool     `json:"metadata_only"`
 }
 
 type Candidate struct {
-	Rule Rule `json:"rule"`
-	Path string `json:"path"`
-	Footprint Footprint `json:"footprint"`
-	Reclaimable *Estimate `json:"estimated_reclaimable"`
-	PreconditionsVerified bool `json:"preconditions_verified"`
-	ExecutionAllowed bool `json:"execution_allowed"`
+	Rule                  Rule      `json:"rule"`
+	Path                  string    `json:"path"`
+	Footprint             Footprint `json:"footprint"`
+	Reclaimable           *Estimate `json:"estimated_reclaimable"`
+	PreconditionsVerified bool      `json:"preconditions_verified"`
+	ExecutionAllowed      bool      `json:"execution_allowed"`
 }
 
 type Report struct {
-	SchemaVersion int `json:"schema_version"`
-	GeneratedAt time.Time `json:"generated_at"`
-	APFS APFSReport `json:"apfs"`
-	Candidates []Candidate `json:"candidates"`
-	CoverageNotes []string `json:"coverage_notes"`
+	SchemaVersion int         `json:"schema_version"`
+	GeneratedAt   time.Time   `json:"generated_at"`
+	APFS          APFSReport  `json:"apfs"`
+	Candidates    []Candidate `json:"candidates"`
+	CoverageNotes []string    `json:"coverage_notes"`
 }
 
 func rule(id, product, category, path string, risk Risk, method string, conditions ...string) Rule {
-	return Rule{ID:id, Version:1, Product:product, Category:category, PathTemplate:path, Risk:risk, Method:method, Preconditions:conditions, MetadataOnly:true}
+	return Rule{ID: id, Version: 1, Product: product, Category: category, PathTemplate: path, Risk: risk, Method: method, Preconditions: conditions, MetadataOnly: true}
 }
 
 // Registry is a discovery allowlist, not an execution allowlist. Methods are
@@ -93,8 +93,12 @@ func resolve(home, template string) string {
 }
 
 func chromeProfile(name string) bool {
-	if name == "Default" { return true }
-	if !strings.HasPrefix(name, "Profile ") { return false }
+	if name == "Default" {
+		return true
+	}
+	if !strings.HasPrefix(name, "Profile ") {
+		return false
+	}
 	n, err := strconv.Atoi(strings.TrimPrefix(name, "Profile "))
 	return err == nil && n >= 0
 }
@@ -106,7 +110,9 @@ func profileRules(home string) ([]Rule, []string) {
 		path := resolve(home, base)
 		info, err := checkedRoot(path)
 		if err != nil {
-			if !os.IsNotExist(err) { notes = append(notes, fmt.Sprintf("Chrome discovery incomplete for %s: %v", base, err)) }
+			if !os.IsNotExist(err) {
+				notes = append(notes, fmt.Sprintf("Chrome discovery incomplete for %s: %v", base, err))
+			}
 			continue
 		}
 		if !info.IsDir() || dataless(info) {
@@ -119,12 +125,14 @@ func profileRules(home string) ([]Rule, []string) {
 			continue
 		}
 		for _, e := range entries {
-			if !e.IsDir() || !chromeProfile(e.Name()) { continue }
-			for _, leaf := range []string{"Cache","Code Cache","GPUCache"} {
+			if !e.IsDir() || !chromeProfile(e.Name()) {
+				continue
+			}
+			for _, leaf := range []string{"Cache", "Code Cache", "GPUCache"} {
 				rules = append(rules, rule("chrome.profile_cache", "Chrome", "cache", base+"/"+e.Name()+"/"+leaf, ConditionalSafe, "cache-only review", "all browser processes stopped", "preserve service workers, site storage and profile data"))
 			}
-			if strings.Contains(base,"Application Support") {
-				for _, leaf := range []string{"Service Worker","IndexedDB","File System","Extensions"} {
+			if strings.Contains(base, "Application Support") {
+				for _, leaf := range []string{"Service Worker", "IndexedDB", "File System", "Extensions"} {
 					rules = append(rules, rule("chrome.profile_data", "Chrome", "persistent", base+"/"+e.Name()+"/"+leaf, Protected, "none"))
 				}
 			}
@@ -134,8 +142,8 @@ func profileRules(home string) ([]Rule, []string) {
 }
 
 func Analyze(ctx context.Context, home string) Report {
-	r := Report{SchemaVersion:SchemaVersion, GeneratedAt:time.Now().UTC(), APFS:ReadAPFS(ctx), Candidates:[]Candidate{},
-		CoverageNotes:[]string{"Metadata-only discovery; no cleanup performed. Not a whole-machine inventory.", "Per-candidate bytes are not additive: APFS clones, hardlinks, overlaps and snapshots can retain extents.", "Conditional-safe rules require independent precondition checks; no action is authorized.", "Cloud provider trees are not traversed. Reduced allocation does not prove sparseness.", "Docker daemon contents, purgeable bytes, snapshot-exclusive extents and deleted-open files are not measured."}}
+	r := Report{SchemaVersion: SchemaVersion, GeneratedAt: time.Now().UTC(), APFS: ReadAPFS(ctx), Candidates: []Candidate{},
+		CoverageNotes: []string{"Metadata-only discovery; no cleanup performed. Not a whole-machine inventory.", "Per-candidate bytes are not additive: APFS clones, hardlinks, overlaps and snapshots can retain extents.", "Conditional-safe rules require independent precondition checks; no action is authorized.", "Cloud provider trees are not traversed. Reduced allocation does not prove sparseness.", "Docker daemon contents, purgeable bytes, snapshot-exclusive extents and deleted-open files are not measured."}}
 	if !filepath.IsAbs(home) || filepath.Clean(home) == "/" {
 		r.CoverageNotes = append(r.CoverageNotes, "invalid or missing home directory; discovery skipped")
 		return r
@@ -144,17 +152,17 @@ func Analyze(ctx context.Context, home string) Report {
 	r.CoverageNotes = append(r.CoverageNotes, notes...)
 	for _, rule := range append(Registry(), profiles...) {
 		path := resolve(home, rule.PathTemplate)
-		f := Footprint{State:Skipped, Notes:[]string{"excluded from recursive scan by policy"}}
+		f := Footprint{State: Skipped, Notes: []string{"excluded from recursive scan by policy"}}
 		switch rule.ID {
 		case "cloud.storage", "system.vm", "system.preboot", "system.assets":
 		default:
 			if ctx.Err() != nil {
-				f = Footprint{State:Unknown, Notes:[]string{ctx.Err().Error()}}
+				f = Footprint{State: Unknown, Notes: []string{ctx.Err().Error()}}
 			} else {
 				f = ScanWithBudget(ctx, path)
 			}
 		}
-		r.Candidates = append(r.Candidates, Candidate{Rule:rule, Path:path, Footprint:f, Reclaimable:estimate(rule.Risk,f)})
+		r.Candidates = append(r.Candidates, Candidate{Rule: rule, Path: path, Footprint: f, Reclaimable: estimate(rule.Risk, f)})
 	}
 	return r
 }

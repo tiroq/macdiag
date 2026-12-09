@@ -17,47 +17,47 @@ type State string
 
 const (
 	Complete State = "complete"
-	Partial State = "partial"
-	Missing State = "missing"
-	Unknown State = "unknown"
-	Skipped State = "skipped"
+	Partial  State = "partial"
+	Missing  State = "missing"
+	Unknown  State = "unknown"
+	Skipped  State = "skipped"
 )
 
 type Risk string
 
 const (
 	ConditionalSafe Risk = "conditional_safe"
-	Review Risk = "review"
-	Manual Risk = "manual"
-	Protected Risk = "protected"
-	DiagnosticOnly Risk = "diagnostic_only"
+	Review          Risk = "review"
+	Manual          Risk = "manual"
+	Protected       Risk = "protected"
+	DiagnosticOnly  Risk = "diagnostic_only"
 )
 
 type Footprint struct {
-	State State `json:"state"`
-	LogicalBytes uint64 `json:"logical_bytes"`
-	AllocatedBytes uint64 `json:"allocated_bytes"`
-	UniqueFiles uint64 `json:"unique_files"`
-	HardlinkAliases uint64 `json:"hardlink_aliases"`
-	MultiplyLinkedFiles uint64 `json:"multiply_linked_files"`
-	DatalessFiles uint64 `json:"dataless_files"`
-	ReducedAllocationFiles uint64 `json:"reduced_allocation_files"`
-	SkippedSymlinks uint64 `json:"skipped_symlinks"`
-	SkippedMounts uint64 `json:"skipped_mounts"`
-	SkippedDatalessDirs uint64 `json:"skipped_dataless_dirs"`
-	Errors uint64 `json:"error_count"`
-	Notes []string `json:"notes,omitempty"`
+	State                  State    `json:"state"`
+	LogicalBytes           uint64   `json:"logical_bytes"`
+	AllocatedBytes         uint64   `json:"allocated_bytes"`
+	UniqueFiles            uint64   `json:"unique_files"`
+	HardlinkAliases        uint64   `json:"hardlink_aliases"`
+	MultiplyLinkedFiles    uint64   `json:"multiply_linked_files"`
+	DatalessFiles          uint64   `json:"dataless_files"`
+	ReducedAllocationFiles uint64   `json:"reduced_allocation_files"`
+	SkippedSymlinks        uint64   `json:"skipped_symlinks"`
+	SkippedMounts          uint64   `json:"skipped_mounts"`
+	SkippedDatalessDirs    uint64   `json:"skipped_dataless_dirs"`
+	Errors                 uint64   `json:"error_count"`
+	Notes                  []string `json:"notes,omitempty"`
 }
 
 type Estimate struct {
 	MinBytes uint64 `json:"min_bytes"`
 	MaxBytes uint64 `json:"max_bytes"`
-	Basis string `json:"basis"`
+	Basis    string `json:"basis"`
 }
 
 type inodeKey struct {
 	device uint64
-	inode uint64
+	inode  uint64
 }
 
 // checkedRoot refuses symlinks in any component, including the root itself.
@@ -76,7 +76,7 @@ func checkedRoot(path string) (os.FileInfo, error) {
 		}
 	}
 	var info os.FileInfo
-	for i := len(parts)-1; i >= 0; i-- {
+	for i := len(parts) - 1; i >= 0; i-- {
 		v, err := os.Lstat(parts[i])
 		if err != nil {
 			return nil, err
@@ -200,7 +200,7 @@ func Scan(ctx context.Context, root string, maxEntries uint64) Footprint {
 			return nil
 		}
 		logical := uint64(info.Size())
-		allocated := uint64(st.Blocks)*512
+		allocated := uint64(st.Blocks) * 512
 		f.UniqueFiles++
 		f.LogicalBytes += logical
 		f.AllocatedBytes += allocated
@@ -222,12 +222,12 @@ func Scan(ctx context.Context, root string, maxEntries uint64) Footprint {
 
 func estimate(r Risk, f Footprint) *Estimate {
 	if r == Protected || r == DiagnosticOnly {
-		return &Estimate{Basis:"excluded by policy"}
+		return &Estimate{Basis: "excluded by policy"}
 	}
 	if r != ConditionalSafe || f.State != Complete || f.DatalessFiles != 0 || f.SkippedSymlinks != 0 || f.MultiplyLinkedFiles != 0 {
 		return nil
 	}
-	return &Estimate{MaxBytes:f.AllocatedBytes, Basis:"conditional upper estimate only; preconditions, shared extents and actual free-space delta unverified"}
+	return &Estimate{MaxBytes: f.AllocatedBytes, Basis: "conditional upper estimate only; preconditions, shared extents and actual free-space delta unverified"}
 }
 
 // ScanWithBudget bounds individual rule walks. An incomplete result is retained.

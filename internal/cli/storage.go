@@ -37,9 +37,11 @@ func runStorageDiscovery(cmd *cobra.Command, jsonOutput bool) error {
 		fmt.Fprintln(out, "  APFS:", note)
 	}
 	fmt.Fprintln(out, "Candidates (bytes; not additive):")
+	omitted := 0
 	for _, candidate := range report.Candidates {
 		f := candidate.Footprint
 		if f.State == storage.Missing {
+			omitted++
 			continue
 		}
 		fmt.Fprintf(out, "  %s [%s/%s] %s", candidate.Rule.ID, candidate.Rule.Risk, f.State, candidate.Path)
@@ -55,6 +57,9 @@ func runStorageDiscovery(cmd *cobra.Command, jsonOutput bool) error {
 		for _, note := range f.Notes {
 			fmt.Fprintln(out, "    ", note)
 		}
+	}
+	if omitted > 0 {
+		fmt.Fprintf(out, "  (%d missing candidates omitted; use --json for all states)\n", omitted)
 	}
 	for _, note := range report.CoverageNotes {
 		fmt.Fprintln(out, "Note:", note)
