@@ -26,6 +26,9 @@ var (
 	cleanDryRun     bool
 	cleanYes        bool
 	cleanNoColor    bool
+	cleanProduct    string
+	cleanApply      string
+	cleanConfirm    string
 )
 
 type cleanFlags struct {
@@ -46,6 +49,9 @@ type cleanFlags struct {
 	DryRun     bool
 	Yes        bool
 	NoColor    bool
+	Product    string
+	Apply      string
+	Confirm    string
 }
 
 // Seams keep the CLI safety matrix testable without touching the real filesystem.
@@ -53,14 +59,17 @@ var (
 	cleanDiscoveryRunner = runStorageDiscovery
 	cleanAnalysisRunner  = runCleanAnalysis
 	cleanProposalsRunner = runNativeProposals
+	cleanPlanRunner      = runCleanupPlan
+	cleanApplyRunner     = runCleanupApply
 )
 
 var cleanCmd = &cobra.Command{
 	Use:   "clean",
-	Short: "Inspect disk usage without deleting files",
-	Long: `Inspect storage without deleting anything. Legacy cleanup mutation is disabled
-until a reviewed execution policy exists. Levels, component selectors, --yes and
---dry-run return an explicit error instead of deleting or silently ignoring flags.`,
+	Short: "Inspect storage and apply reviewed pip wheel-cache plans",
+	Long: `Inspect storage without deleting anything, or generate and apply a bounded,
+explicitly confirmed pip wheel-cache cleanup plan. Legacy cleanup mutation stays
+disabled. Levels, component selectors, --yes and --dry-run return an explicit
+error instead of deleting or silently ignoring flags.`,
 	RunE: func(cmd *cobra.Command, _ []string) error {
 		f := cleanFlags{
 			Safe:       cleanSafe,
@@ -80,6 +89,9 @@ until a reviewed execution policy exists. Levels, component selectors, --yes and
 			DryRun:     cleanDryRun,
 			Yes:        cleanYes,
 			NoColor:    cleanNoColor,
+			Product:    strings.ToLower(strings.TrimSpace(cleanProduct)),
+			Apply:      strings.TrimSpace(cleanApply),
+			Confirm:    strings.TrimSpace(cleanConfirm),
 		}
 		if err := validateCleanFlags(f); err != nil {
 			return err
@@ -87,8 +99,14 @@ until a reviewed execution policy exists. Levels, component selectors, --yes and
 		if f.Analyze {
 			return cleanAnalysisRunner(cmd, f)
 		}
+		if f.Apply != "" {
+			return cleanApplyRunner(cmd, f)
+		}
 		if f.Proposals {
-			return cleanProposalsRunner(cmd, f.JSON)
+			return cleanProposalsRunner(cmd, f.Product, f.JSON)
+		}
+		if f.Plan && f.Product != "" {
+			return cleanPlanRunner(cmd, f)
 		}
 		return cleanDiscoveryRunner(cmd, f.JSON)
 	},
@@ -115,19 +133,45 @@ func validateCleanFlags(f cleanFlags) error {
 		return fmt.Errorf("%w: %s; use 'macdiag clean --plan' to inspect storage", cleanup.ErrLegacyMutationDisabled, strings.Join(selectors, ", "))
 	}
 	if f.Yes {
-		return fmt.Errorf("%w: --yes cannot bypass the safety gate", cleanup.ErrLegacyMutationDisabled)
+		return fmt.Errorf("%w: --yes cannot bypass the safety gate; use --apply <plan-id> --confirm <plan-id>", cleanup.ErrLegacyMutationDisabled)
 	}
 	if f.DryRun {
 		return fmt.Errorf("%w: --dry-run is only meaningful for legacy mutation", cleanup.ErrLegacyMutationDisabled)
 	}
+
+	switch f.Product {
+	case "", "pip", "homebrew":
+	default:
+		return fmt.Errorf("unsupported cleanup product %q: supported products are pip and homebrew", f.Product)
+	}
+	if f.Apply != "" && f.Product != "" {
+		return fmt.Errorf("--product cannot override --apply; the plan carries its product")
+	}
+	if f.Product != "" && !f.Proposals && !f.Plan {
+		return fmt.Errorf("--product requires --proposals or --plan")
+	}
+	if f.Confirm != "" && f.Apply == "" {
+		return fmt.Errorf("--confirm requires --apply <plan-id>")
+	}
+	if f.JSON && f.Apply != "" {
+		return fmt.Errorf("--json is not supported with --apply")
+	}
+
 	modes := 0
-	for _, selected := range []bool{f.Plan, f.Analyze, f.Proposals} {
-		if selected {
-			modes++
-		}
+	if f.Plan {
+		modes++
+	}
+	if f.Analyze {
+		modes++
+	}
+	if f.Proposals {
+		modes++
+	}
+	if f.Apply != "" {
+		modes++
 	}
 	if modes > 1 {
-		return fmt.Errorf("--plan, --analyze and --proposals are mutually exclusive")
+		return fmt.Errorf("--plan, --analyze, --proposals and --apply are mutually exclusive")
 	}
 	if f.JSON && modes == 0 {
 		return fmt.Errorf("--json requires --analyze, --plan or --proposals")
@@ -162,11 +206,14 @@ func init() {
 	cleanCmd.Flags().BoolVar(&cleanXcode, "xcode", false, "Rejected: legacy cleanup is disabled")
 	cleanCmd.Flags().BoolVar(&cleanSystem, "system", false, "Rejected: legacy cleanup is disabled")
 
-	cleanCmd.Flags().BoolVar(&cleanPlan, "plan", false, "Read-only storage discovery (default)")
+	cleanCmd.Flags().BoolVar(&cleanPlan, "plan", false, "Plan cleanup (requires --product) or read-only storage discovery")
 	cleanCmd.Flags().BoolVar(&cleanAnalyze, "analyze", false, "Read-only disk usage analysis")
 	cleanCmd.Flags().BoolVar(&cleanProposals, "proposals", false, "Read-only native cleanup proposals")
 	cleanCmd.Flags().BoolVar(&cleanJSON, "json", false, "Output JSON (requires --analyze, --plan or --proposals)")
 	cleanCmd.Flags().BoolVar(&cleanDryRun, "dry-run", false, "Rejected: legacy cleanup is disabled")
-	cleanCmd.Flags().BoolVar(&cleanYes, "yes", false, "Rejected: legacy cleanup is disabled")
+	cleanCmd.Flags().BoolVar(&cleanYes, "yes", false, "Rejected: use --apply and --confirm")
 	cleanCmd.Flags().BoolVar(&cleanNoColor, "no-color", false, "Disable colored output")
+	cleanCmd.Flags().StringVar(&cleanProduct, "product", "", "Cleanup product: pip or homebrew (proposals/plan)")
+	cleanCmd.Flags().StringVar(&cleanApply, "apply", "", "Apply a saved plan by exact plan ID")
+	cleanCmd.Flags().StringVar(&cleanConfirm, "confirm", "", "Exact plan ID confirmation for non-interactive --apply")
 }
