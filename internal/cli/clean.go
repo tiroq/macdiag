@@ -1,9 +1,8 @@
 package cli
 
 import (
-	"context"
 	"fmt"
-	"os"
+	"strings"
 
 	"github.com/spf13/cobra"
 	"github.com/tiroq/macdiag/internal/app/cleanup"
@@ -39,6 +38,7 @@ type cleanFlags struct {
 	Brew       bool
 	Xcode      bool
 	System     bool
+	Plan       bool
 	Analyze    bool
 	JSON       bool
 	DryRun     bool
@@ -46,18 +46,20 @@ type cleanFlags struct {
 	NoColor    bool
 }
 
+// Seams keep the CLI safety matrix testable without touching the real filesystem.
+var (
+	cleanDiscoveryRunner = runStorageDiscovery
+	cleanAnalysisRunner  = runCleanAnalysis
+)
+
 var cleanCmd = &cobra.Command{
 	Use:   "clean",
-	Short: "Clean caches or analyze disk usage",
-	Long:  `Clean regenerable caches with safety levels, or run disk usage analysis without deleting files.`,
-	RunE: func(cmd *cobra.Command, args []string) error {
-		if cleanPlan {
-			if cleanSafe || cleanDev || cleanAggressive || cleanAll || cleanDocker || cleanOllama || cleanChrome || cleanBrew || cleanXcode || cleanSystem || cleanAnalyze || cleanYes {
-				return fmt.Errorf("--plan cannot be combined with legacy cleanup levels, components, --analyze or --yes")
-			}
-			return runStorageDiscovery(cmd, cleanJSON)
-		}
-		opts, err := resolveCleanOptions(cleanFlags{
+	Short: "Inspect disk usage without deleting files",
+	Long: `Inspect storage without deleting anything. Legacy cleanup mutation is disabled
+until a reviewed execution policy exists. Levels, component selectors, --yes and
+--dry-run return an explicit error instead of deleting or silently ignoring flags.`,
+	RunE: func(cmd *cobra.Command, _ []string) error {
+		f := cleanFlags{
 			Safe:       cleanSafe,
 			Dev:        cleanDev,
 			Aggressive: cleanAggressive,
@@ -68,88 +70,89 @@ var cleanCmd = &cobra.Command{
 			Brew:       cleanBrew,
 			Xcode:      cleanXcode,
 			System:     cleanSystem,
+			Plan:       cleanPlan,
 			Analyze:    cleanAnalyze,
 			JSON:       cleanJSON,
 			DryRun:     cleanDryRun,
 			Yes:        cleanYes,
 			NoColor:    cleanNoColor,
-		})
-		if err != nil {
+		}
+		if err := validateCleanFlags(f); err != nil {
 			return err
 		}
-		opts.Output = os.Stdout
-		opts.Stderr = os.Stderr
-		opts.Input = os.Stdin
-		return cleanup.Run(context.Background(), opts)
+		if f.Analyze {
+			return cleanAnalysisRunner(cmd, f)
+		}
+		return cleanDiscoveryRunner(cmd, f.JSON)
 	},
 }
 
-func resolveCleanOptions(f cleanFlags) (cleanup.Options, error) {
-	levels := 0
-	selectedLevel := ""
-	if f.Safe {
-		levels++
-		selectedLevel = cleanup.LevelSafe
+func validateCleanFlags(f cleanFlags) error {
+	var selectors []string
+	add := func(selected bool, name string) {
+		if selected {
+			selectors = append(selectors, name)
+		}
 	}
-	if f.Dev {
-		levels++
-		selectedLevel = cleanup.LevelDev
+	add(f.Safe, "--safe")
+	add(f.Dev, "--dev")
+	add(f.Aggressive, "--aggressive")
+	add(f.All, "--all")
+	add(f.Docker, "--docker")
+	add(f.Ollama, "--ollama")
+	add(f.Chrome, "--chrome")
+	add(f.Brew, "--brew")
+	add(f.Xcode, "--xcode")
+	add(f.System, "--system")
+	if len(selectors) > 0 {
+		return fmt.Errorf("%w: %s; use 'macdiag clean --plan' to inspect storage", cleanup.ErrLegacyMutationDisabled, strings.Join(selectors, ", "))
 	}
-	if f.Aggressive || f.All {
-		levels++
-		selectedLevel = cleanup.LevelAggressive
+	if f.Yes {
+		return fmt.Errorf("%w: --yes cannot bypass the safety gate", cleanup.ErrLegacyMutationDisabled)
 	}
-	if levels > 1 {
-		return cleanup.Options{}, fmt.Errorf("cannot specify multiple cleanup levels")
+	if f.DryRun {
+		return fmt.Errorf("%w: --dry-run is only meaningful for legacy mutation", cleanup.ErrLegacyMutationDisabled)
 	}
-	if selectedLevel == "" {
-		selectedLevel = cleanup.LevelSafe
+	if f.Plan && f.Analyze {
+		return fmt.Errorf("--plan cannot be combined with --analyze")
 	}
-	if f.JSON && !f.Analyze {
-		return cleanup.Options{}, fmt.Errorf("--json requires --analyze")
+	if f.JSON && !f.Analyze && !f.Plan {
+		return fmt.Errorf("--json requires --analyze or --plan")
 	}
+	return nil
+}
 
-	hasLevel := f.Safe || f.Dev || f.Aggressive || f.All
-	hasComponent := f.Docker || f.Ollama || f.Chrome || f.Brew || f.Xcode || f.System
-
-	return cleanup.Options{
-		Level:        selectedLevel,
-		DryRun:       f.DryRun,
-		SkipConfirm:  f.Yes,
-		AnalyzeOnly:  f.Analyze,
-		AnalyzeJSON:  f.JSON,
-		NoColor:      f.NoColor,
-		DoDocker:     f.Docker,
-		DoOllama:     f.Ollama,
-		DoChrome:     f.Chrome,
-		DoHomebrew:   f.Brew,
-		DoXcode:      f.Xcode,
-		DoSystem:     f.System,
-		DoDevCaches:  true,
-		HasLevel:     hasLevel,
-		HasComponent: hasComponent,
-	}, nil
+func runCleanAnalysis(cmd *cobra.Command, f cleanFlags) error {
+	return cleanup.Run(cmd.Context(), cleanup.Options{
+		Level:       cleanup.LevelSafe,
+		AnalyzeOnly: true,
+		AnalyzeJSON: f.JSON,
+		NoColor:     f.NoColor,
+		Output:      cmd.OutOrStdout(),
+		Stderr:      cmd.ErrOrStderr(),
+		Input:       cmd.InOrStdin(),
+	})
 }
 
 func init() {
 	rootCmd.AddCommand(cleanCmd)
 
-	cleanCmd.Flags().BoolVar(&cleanSafe, "safe", false, "Safe cleanup mode")
-	cleanCmd.Flags().BoolVar(&cleanDev, "dev", false, "Safe + disposable development dependencies")
-	cleanCmd.Flags().BoolVar(&cleanAggressive, "aggressive", false, "Destructive cleanup (prompts unless --yes)")
-	cleanCmd.Flags().BoolVar(&cleanAll, "all", false, "Alias for --aggressive")
+	cleanCmd.Flags().BoolVar(&cleanSafe, "safe", false, "Rejected: legacy cleanup is disabled")
+	cleanCmd.Flags().BoolVar(&cleanDev, "dev", false, "Rejected: legacy cleanup is disabled")
+	cleanCmd.Flags().BoolVar(&cleanAggressive, "aggressive", false, "Rejected: legacy cleanup is disabled")
+	cleanCmd.Flags().BoolVar(&cleanAll, "all", false, "Rejected: legacy cleanup is disabled")
 
-	cleanCmd.Flags().BoolVar(&cleanDocker, "docker", false, "Clean Docker only")
-	cleanCmd.Flags().BoolVar(&cleanOllama, "ollama", false, "Clean Ollama only")
-	cleanCmd.Flags().BoolVar(&cleanChrome, "chrome", false, "Clean Chrome only")
-	cleanCmd.Flags().BoolVar(&cleanBrew, "brew", false, "Clean Homebrew only")
-	cleanCmd.Flags().BoolVar(&cleanXcode, "xcode", false, "Clean Xcode only")
-	cleanCmd.Flags().BoolVar(&cleanSystem, "system", false, "Clean macOS logs/trash only")
+	cleanCmd.Flags().BoolVar(&cleanDocker, "docker", false, "Rejected: legacy cleanup is disabled")
+	cleanCmd.Flags().BoolVar(&cleanOllama, "ollama", false, "Rejected: legacy cleanup is disabled")
+	cleanCmd.Flags().BoolVar(&cleanChrome, "chrome", false, "Rejected: legacy cleanup is disabled")
+	cleanCmd.Flags().BoolVar(&cleanBrew, "brew", false, "Rejected: legacy cleanup is disabled")
+	cleanCmd.Flags().BoolVar(&cleanXcode, "xcode", false, "Rejected: legacy cleanup is disabled")
+	cleanCmd.Flags().BoolVar(&cleanSystem, "system", false, "Rejected: legacy cleanup is disabled")
 
-	cleanCmd.Flags().BoolVar(&cleanPlan, "plan", false, "Discover cleanup candidates without executing any action")
-	cleanCmd.Flags().BoolVar(&cleanAnalyze, "analyze", false, "Analyze disk usage only (no deletion)")
+	cleanCmd.Flags().BoolVar(&cleanPlan, "plan", false, "Read-only storage discovery (default)")
+	cleanCmd.Flags().BoolVar(&cleanAnalyze, "analyze", false, "Read-only disk usage analysis")
 	cleanCmd.Flags().BoolVar(&cleanJSON, "json", false, "Output JSON (requires --analyze or --plan)")
-	cleanCmd.Flags().BoolVar(&cleanDryRun, "dry-run", false, "Show what would be deleted")
-	cleanCmd.Flags().BoolVar(&cleanYes, "yes", false, "Skip aggressive confirmation")
+	cleanCmd.Flags().BoolVar(&cleanDryRun, "dry-run", false, "Rejected: legacy cleanup is disabled")
+	cleanCmd.Flags().BoolVar(&cleanYes, "yes", false, "Rejected: legacy cleanup is disabled")
 	cleanCmd.Flags().BoolVar(&cleanNoColor, "no-color", false, "Disable colored output")
 }

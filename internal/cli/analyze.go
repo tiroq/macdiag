@@ -30,7 +30,6 @@ var analyzeCmd = &cobra.Command{
 			Output:      os.Stdout,
 			Stderr:      os.Stderr,
 			Input:       os.Stdin,
-			DoDevCaches: true,
 		})
 	},
 }

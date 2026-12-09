@@ -10,25 +10,28 @@ import (
 	"testing"
 )
 
-func TestNormalizeOptionsDefaultEnablesAllMajorComponents(t *testing.T) {
+func TestNormalizeOptionsDefaultsToSafeWithoutComponents(t *testing.T) {
 	opts := normalizeOptions(Options{})
 
 	if opts.Level != LevelSafe {
 		t.Fatalf("expected safe level, got %q", opts.Level)
 	}
-	if !opts.DoDocker || !opts.DoOllama || !opts.DoHomebrew || !opts.DoChrome || !opts.DoXcode || !opts.DoSystem {
-		t.Fatalf("expected all major components enabled by default")
+	if opts.DoDocker || opts.DoOllama || opts.DoHomebrew || opts.DoChrome || opts.DoXcode || opts.DoSystem {
+		t.Fatalf("expected no components to be enabled implicitly")
 	}
-	if !opts.DoDevCaches {
-		t.Fatalf("expected developer caches enabled by default")
+	if opts.DoDevCaches {
+		t.Fatalf("expected developer caches to remain disabled unless selected")
 	}
 }
 
-func TestNormalizeOptionsLevelWithoutComponentsEnablesAllMajorComponents(t *testing.T) {
+func TestNormalizeOptionsLevelWithoutComponentsDoesNotEnableAnything(t *testing.T) {
 	opts := normalizeOptions(Options{Level: LevelDev, HasLevel: true})
 
-	if !opts.DoDocker || !opts.DoOllama || !opts.DoHomebrew || !opts.DoChrome || !opts.DoXcode || !opts.DoSystem {
-		t.Fatalf("expected all major components enabled when level is set without components")
+	if opts.DoDocker || opts.DoOllama || opts.DoHomebrew || opts.DoChrome || opts.DoXcode || opts.DoSystem {
+		t.Fatalf("expected levels to not auto-enable components")
+	}
+	if opts.DoDevCaches {
+		t.Fatalf("expected developer caches to remain disabled")
 	}
 }
 
