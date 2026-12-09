@@ -6,11 +6,23 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"syscall"
+
+	"github.com/tiroq/macdiag/internal/app/cleanup/storage"
 )
 
 const bytesPerBlock uint64 = 512
+
+// brewDownloadPattern is Homebrew's download cache naming shape:
+// "<name>--<version><extension>", including cask "<sha>--<token>--<version>".
+// It is classification evidence only, never proof of content or safe removal.
+var brewDownloadPattern = regexp.MustCompile(`^[^/]+--.+\.(?:tar\.gz|tar\.xz|tar\.bz2|tbz|zip|dmg|pkg)$`)
+
+func isHomebrewDownloadArtifact(name string) bool {
+	return brewDownloadPattern.MatchString(name)
+}
 
 type entryKind string
 
@@ -55,6 +67,14 @@ type cacheScan struct {
 // scanCache walks root without following symlinks. It never crosses a device
 // boundary. Symlinks are recorded but their targets are never traversed, so a
 // link to an outside directory cannot pull outside content into inventory.
+// Dataless directories are skipped before enumeration; dataless files are
+// classified unknown because their content is not local.
+//
+// This walk is metadata-only and read-only, but it is not a security boundary:
+// a directory can be replaced between lstat and ReadDir, an entry can be
+// renamed after inventory, and a mount can appear below the root. Any future
+// executor must revalidate canonical path, device and inode immediately before
+// mutation instead of trusting these observations.
 func scanCache(ctx context.Context, root string, maxEntries uint64) cacheScan {
 	scan := cacheScan{Root: root, State: StateDetected}
 	rootInfo, err := os.Lstat(root)
@@ -129,13 +149,19 @@ func scanCache(ctx context.Context, root string, maxEntries uint64) cacheScan {
 				continue
 			}
 			mode := info.Mode()
+			dataless := storage.IsDataless(info)
 			if mode&os.ModeSymlink != 0 {
 				entry := cacheEntry{
 					AbsPath: abs, RelPath: rel, Kind: kindSymlink, FileType: "symlink",
 					Device: uint64(stat.Dev), Inode: uint64(stat.Ino),
 					LinkCount: uint64(stat.Nlink), Size: uint64(maxInt64(info.Size())),
 				}
-				entry.Allocated, _ = allocatedBytes(stat.Blocks)
+				if allocated, ok := allocatedBytes(stat.Blocks); ok {
+					entry.Allocated = allocated
+				} else {
+					scan.Errors++
+					markPartial("invalid allocated block count: " + rel)
+				}
 				if target, err := os.Readlink(abs); err == nil {
 					entry.LinkTarget = target
 					entry.LinkEscapes = symlinkEscapes(root, abs, target)
@@ -156,6 +182,11 @@ func scanCache(ctx context.Context, root string, maxEntries uint64) cacheScan {
 				continue
 			}
 			if mode.IsDir() {
+				if dataless {
+					recordUnknown(abs, rel, kindUnknown, "dataless directory not enumerated")
+					markPartial("dataless directory skipped: " + rel)
+					continue
+				}
 				if !walk(abs) {
 					return false
 				}
@@ -166,8 +197,15 @@ func scanCache(ctx context.Context, root string, maxEntries uint64) cacheScan {
 				LinkCount: uint64(stat.Nlink), Size: uint64(maxInt64(info.Size())),
 				FileType: fileType(mode),
 			}
-			entry.Allocated, _ = allocatedBytes(stat.Blocks)
+			if allocated, ok := allocatedBytes(stat.Blocks); ok {
+				entry.Allocated = allocated
+			} else {
+				scan.Errors++
+				markPartial("invalid allocated block count: " + rel)
+			}
 			switch {
+			case dataless:
+				entry.Kind = kindUnknown
 			case mode.IsRegular() && strings.HasSuffix(child.Name(), ".lock"):
 				entry.Kind = kindLock
 				// Most cache lock files are persistent coordination files, not
@@ -176,10 +214,10 @@ func scanCache(ctx context.Context, root string, maxEntries uint64) cacheScan {
 				if strings.Contains(child.Name(), ".incomplete") {
 					scan.ActiveTransactions = true
 				}
-			case mode.IsRegular() && strings.Contains(child.Name(), ".incomplete"):
+			case mode.IsRegular() && strings.HasSuffix(child.Name(), ".incomplete"):
 				entry.Kind = kindIncomplete
 				scan.ActiveTransactions = true
-			case mode.IsRegular():
+			case mode.IsRegular() && isHomebrewDownloadArtifact(child.Name()):
 				entry.Kind = kindArtifact
 			default:
 				entry.Kind = kindUnknown
@@ -194,8 +232,15 @@ func scanCache(ctx context.Context, root string, maxEntries uint64) cacheScan {
 				}
 			}
 			scan.Entries = append(scan.Entries, entry)
-			if entry.Kind == kindUnknown {
-				recordUnknown(abs, rel, kindUnknown, "unsupported file type: "+entry.FileType)
+			switch entry.Kind {
+			case kindUnknown:
+				if dataless {
+					recordUnknown(abs, rel, kindUnknown, "dataless object not classified")
+				} else if mode.IsRegular() {
+					recordUnknown(abs, rel, kindUnknown, "regular file without Homebrew download naming evidence")
+				} else {
+					recordUnknown(abs, rel, kindUnknown, "unsupported file type: "+entry.FileType)
+				}
 			}
 		}
 		return true
@@ -216,9 +261,21 @@ func symlinkEscapes(root, linkPath, target string) bool {
 	return !within(cleanRoot, resolved)
 }
 
+// within reports whether path is root or inside root. It requires absolute
+// paths and treats "/" as containing every absolute path; a lexical prefix
+// check would otherwise report "/" as containing nothing.
 func within(root, path string) bool {
+	if root == "" || path == "" {
+		return false
+	}
 	root = filepath.Clean(root)
 	path = filepath.Clean(path)
+	if !filepath.IsAbs(root) || !filepath.IsAbs(path) {
+		return false
+	}
+	if root == string(filepath.Separator) {
+		return true
+	}
 	return path == root || strings.HasPrefix(path, root+string(filepath.Separator))
 }
 

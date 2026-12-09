@@ -66,6 +66,10 @@ type Estimate struct {
 
 const bytesPerBlock uint64 = 512
 
+// IsDataless reports whether an entry is a dataless placeholder. It never
+// reads content; the platform flag comes from the build-tagged helper.
+func IsDataless(info fs.FileInfo) bool { return dataless(info) }
+
 // canAddBytes reports whether a+b fits in uint64. Callers must not wrap.
 func canAddBytes(a, b uint64) bool {
 	return a <= ^uint64(0)-b

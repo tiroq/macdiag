@@ -61,24 +61,53 @@ Each command has a timeout (8 seconds by default).
 
 ## Cache-only inventory
 
-Only the canonical `brew --cache` root is scanned. Cellar, repository, prefix,
-home and any ancestor of those paths are rejected as cache roots. The cache root
-itself must be a real directory, not a symlink. Inventory:
+Only the canonical `brew --cache` root is scanned, and only when the
+installation is `detected` and its boundary is `detected`. `unsupported`,
+`ambiguous`, `partial` and `unknown` installations are never inventoried.
 
-- records regular downloaded artifacts individually;
-- distinguishes incomplete downloads (`.incomplete`), lock files (`.lock`) and
-  symlinks from regular artifacts;
+A cache root is rejected when it is relative, the filesystem root, a top-level
+system directory, a symlink, or has any symlink, dataless or non-directory
+ancestor. Protected roots are Cellar, repository, prefix, the home directory,
+Documents, Desktop, Downloads, Pictures, Music, Movies, iCloud Drive,
+CloudStorage, Keychains and Application Support, plus the prefix, Cellar and
+repository of every other detected installation. A cache root may not equal or
+contain a protected root, and may not be inside a sensitive one. A protected
+root that exists but cannot be resolved rejects the boundary; a missing one
+protects no data.
+
+Without explicit scope, inventory is limited to the recognized locations
+`~/Library/Caches/Homebrew` and `~/.cache/Homebrew`. Any other root requires an
+entry in `Options.VerifiedCacheRoots`; an unlisted custom root is reported
+`unsupported` and never read. A custom root that would include a recognized
+cache root is rejected.
+
+A cache root shared by two installations is inventoried once and the sharing is
+reported; nested cache roots are rejected so bytes are never counted twice.
+Cellars are listed as protected roots.
+
+Inventory:
+
+- classifies a regular file as a downloaded artifact only when its name matches
+  Homebrew's download shape (`<name>--<version>` plus a known extension);
+  other regular files are `unknown`, never removal candidates;
+- keeps `.lock`, `.incomplete`, symlinks and special files explicitly
+  preserved;
+- skips dataless directories before enumeration and classifies dataless files
+  as unknown, using the Storage Discovery `SF_DATALESS` check;
 - never follows symlinks and classifies a link whose lexical target escapes the
   canonical root as an escape;
-- counts multiply-linked files once and marks their reclaim estimate unknown;
+- counts multiply-linked files once, marks their reclaim estimate unknown and
+  keeps them blocked;
 - skips and reports device boundaries, unreadable directories and special
   files;
-- marks the inventory `partial` on permission errors, cancellation or entry
-  budget exhaustion;
+- marks the inventory `partial` on permission errors, invalid `st_blocks`
+  values, dataless directories, cancellation or entry budget exhaustion;
 - reports every unknown object explicitly in `unknown_objects`.
 
-Installed packages, Cellar contents, configuration and persistent data are never
-scanned as reclaimable cache. Cellars are listed as protected roots.
+The walk is metadata-only but is not a security boundary: directories and
+entries can be replaced between `lstat`, `ReadDir` and any later execution.
+A future executor must revalidate canonical path, device and inode immediately
+before mutation. No mutation is authorized in this phase.
 
 ## Native preview investigation
 
@@ -121,8 +150,11 @@ does not implement that adapter or any executor.
     GOTOOLCHAIN=local go vet ./...
 
 Tests use temporary fixtures and injected commands. They cover multiple
-installations, configured cache overrides, symlink escapes, hard links, unknown
-objects, active downloads, unsupported versions, command failure and timeout,
-partial inventory, protected Cellar roots, unsafe cache roots, stable path-free
-IDs, and a before/after metadata snapshot proving discovery performs zero
-mutation.
+installations, configured cache overrides with explicit scope, filesystem-root
+and relative roots, home and protected-directory rejection, symlinked
+ancestors, unresolved protected roots, overlap with another installation,
+shared cache roots counted once, artifact-name evidence, symlink escapes, hard
+links, unknown objects, active downloads, unsupported versions, command failure
+and timeout, partial inventory, protected Cellar roots, unsafe cache roots,
+stable path-free IDs, and a before/after metadata snapshot proving discovery
+performs zero mutation.

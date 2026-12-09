@@ -12,6 +12,8 @@ import (
 	"strings"
 	"syscall"
 	"time"
+
+	"github.com/tiroq/macdiag/internal/app/cleanup/storage"
 )
 
 const (
@@ -57,6 +59,10 @@ type Options struct {
 	// BrewPaths overrides detection roots. Defaults to the standard ARM and
 	// Intel executable locations.
 	BrewPaths []string
+	// VerifiedCacheRoots explicitly authorizes non-standard cache roots. A
+	// custom root outside the recognized Homebrew cache locations is never
+	// inventoried without an entry here.
+	VerifiedCacheRoots []string
 	// Command overrides inspection command execution.
 	Command CommandFunc
 	// CommandTimeout bounds each inspection command.
@@ -149,13 +155,61 @@ func (a *HomebrewAdapter) Scan(ctx context.Context) Report {
 	}
 
 	scans := make([]cacheScan, len(report.Installations))
+	home := homeDirectory()
 	for index := range report.Installations {
 		installation := &report.Installations[index]
 		report.ProtectedRoots = appendIfMissing(report.ProtectedRoots, installation.Cellar)
-		if installation.CacheState != StateDetected {
+		if installation.CacheRoot == "" {
 			continue
 		}
-		scan := scanCache(ctx, installation.CacheCanonicalRoot, a.opts.MaxEntries)
+		state, canonical, blockers := a.cacheBoundary(*installation, report.Installations, home)
+		installation.CacheState = state
+		installation.CacheCanonicalRoot = canonical
+		installation.Blockers = append(installation.Blockers, blockers...)
+		if state == StateDetected {
+			installation.Evidence = append(installation.Evidence, Evidence{
+				Key: "cache_boundary", Value: canonical + " (" + cacheScopeLabel(canonical, home) + ")", Source: "adapter verification",
+			})
+		} else {
+			installation.Evidence = append(installation.Evidence, Evidence{
+				Key: "cache_boundary", Value: string(state) + ": " + strings.Join(blockers, "; "), Source: "adapter verification",
+			})
+		}
+		if len(blockers) > 0 && installation.State == StateDetected {
+			installation.State = StatePartial
+		}
+	}
+
+	cacheOwners := make(map[string]int)
+	for index := range report.Installations {
+		installation := &report.Installations[index]
+		// Unsupported, ambiguous and unverified installations never reach
+		// inventory, even when a cache path was reported.
+		if installation.State != StateDetected || installation.CacheState != StateDetected {
+			continue
+		}
+		canonical := installation.CacheCanonicalRoot
+		if owner, exists := cacheOwners[canonical]; exists {
+			installation.Blockers = append(installation.Blockers, "cache root shared with installation "+report.Installations[owner].Prefix+"; inventoried once")
+			installation.ActiveTransactions = scans[owner].ActiveTransactions
+			report.Blockers = append(report.Blockers, "shared Homebrew cache root inventoried once: "+canonical)
+			continue
+		}
+		overlap := ""
+		for other := range cacheOwners {
+			if within(other, canonical) || within(canonical, other) {
+				overlap = other
+				break
+			}
+		}
+		if overlap != "" {
+			installation.CacheState = StateAmbiguous
+			installation.Blockers = append(installation.Blockers, "cache root overlaps another installation's cache root: "+overlap)
+			report.Blockers = append(report.Blockers, "overlapping Homebrew cache roots: "+canonical+" and "+overlap)
+			continue
+		}
+		cacheOwners[canonical] = index
+		scan := scanCache(ctx, canonical, a.opts.MaxEntries)
 		scans[index] = scan
 		installation.ActiveTransactions = scan.ActiveTransactions
 		if scan.State == StateUnknown || scan.State == StatePartial {
@@ -301,23 +355,6 @@ func (a *HomebrewAdapter) inspect(ctx context.Context, candidate string) (Instal
 
 	if cacheErr != nil || installation.CacheRoot == "" {
 		installation.CacheState = StateUnknown
-		return installation, true
-	}
-	cacheState, canonicalRoot, blockers := cacheBoundary(installation)
-	installation.CacheState = cacheState
-	installation.CacheCanonicalRoot = canonicalRoot
-	installation.Blockers = append(installation.Blockers, blockers...)
-	if cacheState != StateDetected {
-		installation.Evidence = append(installation.Evidence, Evidence{
-			Key: "cache_boundary", Value: string(cacheState) + ": " + strings.Join(blockers, "; "), Source: "adapter verification",
-		})
-	} else {
-		installation.Evidence = append(installation.Evidence, Evidence{
-			Key: "cache_boundary", Value: "canonical cache root verified outside protected roots", Source: "adapter verification",
-		})
-	}
-	if len(installation.Blockers) > 0 && installation.State == StateDetected {
-		installation.State = StatePartial
 	}
 	return installation, true
 }
@@ -391,12 +428,183 @@ func architectureEvidence(prefix string) ArchitectureEvidence {
 }
 
 type protectedPath struct {
-	name string
-	path string
+	name      string
+	path      string
+	sensitive bool
 }
 
-func cacheBoundary(installation Installation) (State, string, []string) {
+// homeDirectory returns $HOME unchanged so boundary checks can fail closed when
+// the home path itself cannot be resolved.
+func homeDirectory() string {
+	home, err := os.UserHomeDir()
+	if err != nil || !filepath.IsAbs(home) {
+		return ""
+	}
+	return home
+}
+
+// recognizedCacheRoots are the only roots inventoried without explicit scope.
+func recognizedCacheRoots(home string) []string {
+	if home == "" {
+		return nil
+	}
+	return []string{
+		filepath.Join(home, "Library", "Caches", "Homebrew"),
+		filepath.Join(home, ".cache", "Homebrew"),
+	}
+}
+
+// verifiedRoot canonicalizes a root only when every ancestor is a real
+// directory. A symlinked, dataless or non-directory ancestor, a relative path
+// and the filesystem root all make the boundary unprovable, so they are
+// rejected instead of resolved.
+func verifiedRoot(path string) (string, error) {
+	if !filepath.IsAbs(path) {
+		return "", fmt.Errorf("root must be absolute")
+	}
+	clean := filepath.Clean(path)
+	if clean == string(filepath.Separator) {
+		return "", fmt.Errorf("filesystem root is not a valid scope")
+	}
+	var parts []string
+	for p := clean; ; p = filepath.Dir(p) {
+		parts = append(parts, p)
+		if p == filepath.Dir(p) {
+			break
+		}
+	}
+	for i := len(parts) - 1; i >= 0; i-- {
+		info, err := os.Lstat(parts[i])
+		if err != nil {
+			return "", err
+		}
+		if info.Mode()&os.ModeSymlink != 0 {
+			return "", fmt.Errorf("symlink in root ancestry: %s", parts[i])
+		}
+		if !info.IsDir() {
+			return "", fmt.Errorf("non-directory in root ancestry: %s", parts[i])
+		}
+		if storage.IsDataless(info) {
+			return "", fmt.Errorf("dataless directory in root ancestry: %s", parts[i])
+		}
+	}
+	return clean, nil
+}
+
+// resolvedProtected resolves a protected root to its real location so overlap
+// can be decided. Missing roots protect no data and are skipped. A root that
+// exists but cannot be resolved is an error: overlap cannot be disproven.
+func resolvedProtected(path string) (string, error) {
+	if !filepath.IsAbs(path) {
+		return "", fmt.Errorf("protected root is not absolute")
+	}
+	if _, err := os.Lstat(path); err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return "", nil
+		}
+		return "", err
+	}
+	resolved, err := filepath.EvalSymlinks(path)
+	if err != nil {
+		return "", err
+	}
+	info, err := os.Stat(resolved)
+	if err != nil {
+		return "", err
+	}
+	if !info.IsDir() {
+		return "", fmt.Errorf("protected root is not a directory")
+	}
+	return resolved, nil
+}
+
+func (a *HomebrewAdapter) verifiedCacheRoots() []string {
+	roots := make([]string, 0, len(a.opts.VerifiedCacheRoots))
+	for _, root := range a.opts.VerifiedCacheRoots {
+		if !filepath.IsAbs(root) {
+			continue
+		}
+		roots = append(roots, canonicalPath(root))
+	}
+	return roots
+}
+
+func cacheScope(canonical, home string, verified []string) string {
+	for _, root := range recognizedCacheRoots(home) {
+		recognized := canonicalPath(root)
+		if canonical == recognized {
+			return ""
+		}
+		if within(canonical, recognized) {
+			return "custom cache root would include the standard Homebrew cache"
+		}
+	}
+	for _, root := range verified {
+		if canonical == root {
+			return ""
+		}
+	}
+	return "custom cache root requires explicit verified scope"
+}
+
+func cacheScopeLabel(canonical, home string) string {
+	for _, recognized := range recognizedCacheRoots(home) {
+		if canonical == canonicalPath(recognized) {
+			return "recognized Homebrew cache location"
+		}
+	}
+	return "explicitly verified custom cache root"
+}
+
+// protectedRootsFor lists roots of every detected installation, so one
+// installation's cache can never overlap another installation's prefix,
+// Cellar or repository.
+func protectedRootsFor(installation Installation, installations []Installation) []protectedPath {
+	roots := []protectedPath{
+		{name: "Homebrew prefix", path: installation.Prefix, sensitive: true},
+		{name: "Homebrew Cellar", path: installation.Cellar, sensitive: true},
+		{name: "Homebrew repository", path: installation.Repository, sensitive: true},
+	}
+	for _, other := range installations {
+		if other.Executable == "" || other.Executable == installation.Executable {
+			continue
+		}
+		roots = append(roots,
+			protectedPath{name: "other Homebrew prefix", path: other.Prefix, sensitive: true},
+			protectedPath{name: "other Homebrew Cellar", path: other.Cellar, sensitive: true},
+			protectedPath{name: "other Homebrew repository", path: other.Repository, sensitive: true},
+		)
+	}
+	return roots
+}
+
+func homeProtectedRoots(home string) []protectedPath {
+	if home == "" {
+		return nil
+	}
+	return []protectedPath{
+		{name: "home directory", path: home},
+		{name: "Documents", path: filepath.Join(home, "Documents"), sensitive: true},
+		{name: "Desktop", path: filepath.Join(home, "Desktop"), sensitive: true},
+		{name: "Downloads", path: filepath.Join(home, "Downloads"), sensitive: true},
+		{name: "Pictures", path: filepath.Join(home, "Pictures"), sensitive: true},
+		{name: "Music", path: filepath.Join(home, "Music"), sensitive: true},
+		{name: "Movies", path: filepath.Join(home, "Movies"), sensitive: true},
+		{name: "iCloud Drive", path: filepath.Join(home, "Library", "Mobile Documents"), sensitive: true},
+		{name: "CloudStorage", path: filepath.Join(home, "Library", "CloudStorage"), sensitive: true},
+		{name: "Keychains", path: filepath.Join(home, "Library", "Keychains"), sensitive: true},
+		{name: "Application Support", path: filepath.Join(home, "Library", "Application Support"), sensitive: true},
+	}
+}
+
+func (a *HomebrewAdapter) cacheBoundary(installation Installation, installations []Installation, home string) (State, string, []string) {
 	root := installation.CacheRoot
+	if !filepath.IsAbs(root) {
+		return StateUnsupported, "", []string{"cache root is not absolute"}
+	}
+	if filepath.Clean(root) == string(filepath.Separator) {
+		return StateUnsupported, "", []string{"cache root is the filesystem root"}
+	}
 	info, err := os.Lstat(root)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
@@ -410,43 +618,38 @@ func cacheBoundary(installation Installation) (State, string, []string) {
 	if !info.IsDir() {
 		return StateUnsupported, "", []string{"cache root is not a directory"}
 	}
-	canonical, err := filepath.EvalSymlinks(root)
+	canonical, err := verifiedRoot(root)
 	if err != nil {
-		return StateUnknown, "", []string{"cache root canonicalization failed: " + err.Error()}
+		return StateUnsupported, "", []string{"cache boundary rejected: " + err.Error()}
 	}
-	canonicalInfo, err := os.Stat(canonical)
-	if err != nil || !canonicalInfo.IsDir() {
-		return StateUnknown, "", []string{"canonical cache root is not a readable directory"}
+	if filepath.Dir(canonical) == string(filepath.Separator) {
+		return StateUnsupported, canonical, []string{"cache root is a top-level system directory"}
 	}
-	protected := []protectedPath{
-		{"Homebrew prefix", installation.Prefix},
-		{"Homebrew Cellar", installation.Cellar},
-		{"Homebrew repository", installation.Repository},
+	if reason := cacheScope(canonical, home, a.verifiedCacheRoots()); reason != "" {
+		return StateUnsupported, canonical, []string{reason}
 	}
-	home, _ := os.UserHomeDir()
-	if home != "" {
-		protected = append(protected, protectedPath{"home directory", home})
-	}
+
+	protected := append(protectedRootsFor(installation, installations), homeProtectedRoots(home)...)
 	for _, item := range protected {
 		if item.path == "" {
 			continue
 		}
-		path := canonicalPath(item.path)
+		path, err := resolvedProtected(item.path)
+		if err != nil {
+			return StateUnsupported, canonical, []string{"protected root unresolved: " + item.name + ": " + err.Error()}
+		}
+		if path == "" {
+			continue
+		}
 		if canonical == path {
 			return StateUnsupported, canonical, []string{"cache root equals " + item.name}
 		}
 		if within(canonical, path) {
 			return StateUnsupported, canonical, []string{"cache root contains " + item.name + "; protected data would be in scope"}
 		}
-	}
-	if within(canonicalPath(installation.Prefix), canonical) {
-		return StateUnsupported, canonical, []string{"cache root is inside the Homebrew prefix"}
-	}
-	if within(canonicalPath(installation.Cellar), canonical) {
-		return StateUnsupported, canonical, []string{"cache root is inside the Cellar"}
-	}
-	if within(canonicalPath(installation.Repository), canonical) {
-		return StateUnsupported, canonical, []string{"cache root is inside the Homebrew repository"}
+		if item.sensitive && within(path, canonical) {
+			return StateUnsupported, canonical, []string{"cache root is inside " + item.name}
+		}
 	}
 	return StateDetected, canonical, nil
 }
@@ -479,9 +682,18 @@ func (a *HomebrewAdapter) propose(installation Installation, scan cacheScan) []C
 		candidateID := rule + "-" + stableID(HomebrewAdapterID, installation.Prefix, entry.RelPath)
 		proposalID := "prop-" + stableID(HomebrewAdapterID, installation.Prefix, entry.RelPath, string(operation), string(risk))
 		reclaim := reclaimFor(entry)
+		classification := "not a recognized Homebrew download artifact"
+		classificationSource := "lstat"
+		if entry.Kind == kindArtifact {
+			classification = "recognized Homebrew download artifact"
+			classificationSource = "filename pattern"
+		} else if entry.Kind == kindSymlink || entry.Kind == kindLock || entry.Kind == kindIncomplete {
+			classification = "preserved " + string(entry.Kind) + "; never a removal candidate"
+		}
 		evidence := []Evidence{
 			{Key: "cache_root", Value: scan.Root, Source: "brew --cache"},
 			{Key: "relative_path", Value: entry.RelPath, Source: "inventory"},
+			{Key: "classification", Value: classification, Source: classificationSource},
 			{Key: "file_type", Value: entry.FileType, Source: "lstat"},
 			{Key: "link_count", Value: strconv.FormatUint(entry.LinkCount, 10), Source: "lstat"},
 			{Key: "brew_version", Value: installation.Version, Source: "brew --version"},
@@ -539,9 +751,13 @@ func entryPolicy(entry cacheEntry, global []string) (string, OperationType, Risk
 		preconditions := []string{
 			"cache root canonical boundary revalidated",
 			"target is a regular downloaded artifact",
+			"filename evidence revalidated; identity, provenance and content unverified",
 			"no package transaction holds the target",
 			"target inode, device and path unchanged at execution",
 			"native preview semantics independently verified",
+		}
+		if entry.LinkCount > 1 {
+			base = append(base, "target is multiply-linked; shared extents and alias ownership unresolved")
 		}
 		return ruleCacheArtifact, OperationRemoveCacheArtifact, RiskCacheArtifact, preconditions, strings.Join(base, "; ")
 	case kindIncomplete:
