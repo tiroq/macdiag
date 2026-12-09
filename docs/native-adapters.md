@@ -73,7 +73,10 @@ CloudStorage, Keychains and Application Support, plus the prefix, Cellar and
 repository of every other detected installation. A cache root may not equal or
 contain a protected root, and may not be inside a sensitive one. A protected
 root that exists but cannot be resolved rejects the boundary; a missing one
-protects no data.
+protects no data. When the home directory cannot be resolved, every cache
+boundary is rejected. An installation whose Cellar or repository query fails,
+or returns an empty or relative root, is `unknown` and never inventoried: an
+unresolved protected root cannot be proven not to overlap the cache.
 
 Without explicit scope, inventory is limited to the recognized locations
 `~/Library/Caches/Homebrew` and `~/.cache/Homebrew`. Any other root requires an
@@ -152,8 +155,10 @@ does not implement that adapter or any executor.
 Tests use temporary fixtures and injected commands. They cover multiple
 installations, configured cache overrides with explicit scope, filesystem-root
 and relative roots, home and protected-directory rejection, symlinked
-ancestors, unresolved protected roots, overlap with another installation,
-shared cache roots counted once, artifact-name evidence, symlink escapes, hard
+ancestors, unresolved protected roots, unresolved Cellar/repository queries,
+an unresolved home directory, duplicate executables, overlap with another
+installation, shared cache roots counted once, artifact-name and file-type
+evidence, symlink escapes, hard
 links, unknown objects, active downloads, unsupported versions, command failure
 and timeout, partial inventory, protected Cellar roots, unsafe cache roots,
 stable path-free IDs, and a before/after metadata snapshot proving discovery

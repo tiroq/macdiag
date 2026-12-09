@@ -291,11 +291,24 @@ func (a *HomebrewAdapter) inspect(ctx context.Context, candidate string) (Instal
 	if cellar != "" {
 		installation.Cellar = filepath.Clean(cellar)
 	}
+	if repository != "" {
+		installation.Repository = filepath.Clean(repository)
+	}
+	// Empty or relative roots are unresolved, not missing: protected data
+	// could live anywhere, so overlap with the cache cannot be disproven.
+	cellarVerified := cellarErr == nil && installation.Cellar != "" && filepath.IsAbs(installation.Cellar)
+	repositoryVerified := repositoryErr == nil && installation.Repository != "" && filepath.IsAbs(installation.Repository)
 	if cellarErr != nil {
 		installation.Blockers = append(installation.Blockers, "brew --cellar: "+cellarErr.Error())
 	}
 	if repositoryErr != nil {
 		installation.Blockers = append(installation.Blockers, "brew --repository: "+repositoryErr.Error())
+	}
+	if !cellarVerified {
+		installation.Blockers = append(installation.Blockers, "Cellar root unavailable or not absolute; protected boundary cannot be verified")
+	}
+	if !repositoryVerified {
+		installation.Blockers = append(installation.Blockers, "repository root unavailable or not absolute; protected boundary cannot be verified")
 	}
 	if cacheErr != nil {
 		installation.Blockers = append(installation.Blockers, "brew --cache: "+cacheErr.Error())
@@ -305,12 +318,6 @@ func (a *HomebrewAdapter) inspect(ctx context.Context, candidate string) (Instal
 	}
 	if versionErr != nil {
 		installation.Blockers = append(installation.Blockers, "brew --version: "+versionErr.Error())
-	}
-	if installation.Cellar == "" || !filepath.IsAbs(installation.Cellar) {
-		installation.Blockers = append(installation.Blockers, "Cellar root unavailable or not absolute")
-	}
-	if repository != "" {
-		installation.Repository = filepath.Clean(repository)
 	}
 
 	major, parsed := parseBrewVersion(version)
@@ -327,6 +334,12 @@ func (a *HomebrewAdapter) inspect(ctx context.Context, candidate string) (Instal
 		installation.Blockers = append(installation.Blockers, fmt.Sprintf("Homebrew major %d is below verified minimum %d", major, minSupportedHomebrewMajor))
 	default:
 		installation.State = StateDetected
+	}
+	// A supported installation is still unverified when a protected root is
+	// unknown: its cache boundary cannot be proven not to overlap installed
+	// or repository data, so inventory stays closed.
+	if installation.State == StateDetected && (!cellarVerified || !repositoryVerified) {
+		installation.State = StateUnknown
 	}
 
 	if prefixInfo, err := os.Lstat(installation.Prefix); err != nil {
@@ -434,7 +447,8 @@ type protectedPath struct {
 }
 
 // homeDirectory returns $HOME unchanged so boundary checks can fail closed when
-// the home path itself cannot be resolved.
+// the home path itself cannot be resolved; cacheBoundary rejects every cache
+// root while this is empty.
 func homeDirectory() string {
 	home, err := os.UserHomeDir()
 	if err != nil || !filepath.IsAbs(home) {
@@ -599,6 +613,9 @@ func homeProtectedRoots(home string) []protectedPath {
 
 func (a *HomebrewAdapter) cacheBoundary(installation Installation, installations []Installation, home string) (State, string, []string) {
 	root := installation.CacheRoot
+	if home == "" {
+		return StateUnsupported, "", []string{"home directory unresolved; protected roots cannot be verified"}
+	}
 	if !filepath.IsAbs(root) {
 		return StateUnsupported, "", []string{"cache root is not absolute"}
 	}

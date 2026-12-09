@@ -926,6 +926,10 @@ func TestHomebrewArtifactClassificationRequiresEvidence(t *testing.T) {
 	fixture.cacheFile(t, "notes.txt", 64)
 	fixture.cacheFile(t, "pending--2.0.tar.gz.incomplete", 128)
 	fixture.cacheFile(t, "pending--2.0.tar.gz.lock", 1)
+	fifo := filepath.Join(fixture.cache, "pipe--1.0.tar.gz")
+	if err := syscall.Mkfifo(fifo, 0o644); err != nil {
+		t.Fatalf("mkfifo: %v", err)
+	}
 	if err := os.Symlink("alpha--1.0.tar.gz", filepath.Join(fixture.cache, "alias")); err != nil {
 		t.Fatal(err)
 	}
@@ -936,8 +940,8 @@ func TestHomebrewArtifactClassificationRequiresEvidence(t *testing.T) {
 		t.Fatalf("artifact proposals = %d, want 2: %+v", len(artifacts), report.Proposals)
 	}
 	unknown := proposalsByRule(report, ruleCacheUnknown)
-	if len(unknown) != 2 {
-		t.Fatalf("unknown proposals = %d, want 2: %+v", len(unknown), report.Proposals)
+	if len(unknown) != 3 {
+		t.Fatalf("unknown proposals = %d, want 3: %+v", len(unknown), report.Proposals)
 	}
 	for _, proposal := range unknown {
 		if proposal.OperationType != OperationNone || proposal.Risk != RiskUnknown || proposal.ExecutionAllowed {
@@ -1007,4 +1011,69 @@ func TestHomebrewCacheScope(t *testing.T) {
 			t.Fatalf("scope rejection missing: %v", report.Installations[0].Blockers)
 		}
 	})
+}
+
+func TestHomebrewUnresolvedProtectedRootsBlockInventory(t *testing.T) {
+	for _, arg := range []string{"--cellar", "--repository"} {
+		t.Run(arg, func(t *testing.T) {
+			fixture := newBrewFixture(t, "intel")
+			fixture.cacheFile(t, "alpha--1.0.tar.gz", 1024)
+			fake := newFakeBrew(fixture)
+			fake.failArg[arg] = errors.New("query failed")
+
+			report := adapterFor(t, fake, fixture).Scan(context.Background())
+			if report.Installations[0].State != StateUnknown {
+				t.Fatalf("installation state = %s, want unknown; blockers=%v",
+					report.Installations[0].State, report.Installations[0].Blockers)
+			}
+			if len(report.Proposals) != 0 {
+				t.Fatalf("unresolved protected root was inventoried: %+v", report.Proposals)
+			}
+			if !strings.Contains(strings.Join(report.Installations[0].Blockers, " "), "protected boundary cannot be verified") {
+				t.Fatalf("unresolved protected root not reported: %v", report.Installations[0].Blockers)
+			}
+		})
+	}
+}
+
+func TestHomebrewUnresolvedHomeRejectsCacheBoundary(t *testing.T) {
+	fixture := newBrewFixture(t, "intel")
+	fixture.cacheFile(t, "alpha--1.0.tar.gz", 1024)
+	t.Setenv("HOME", "")
+
+	report := adapterFor(t, newFakeBrew(fixture), fixture).Scan(context.Background())
+	if report.Installations[0].CacheState != StateUnsupported {
+		t.Fatalf("cache state = %s, want unsupported", report.Installations[0].CacheState)
+	}
+	if len(report.Proposals) != 0 {
+		t.Fatalf("cache was inventoried without home protection: %+v", report.Proposals)
+	}
+}
+
+func TestHomebrewDuplicateExecutableInventoriedOnce(t *testing.T) {
+	fixture := newBrewFixture(t, "intel")
+	fixture.cacheFile(t, "alpha--1.0.tar.gz", 512)
+	link := filepath.Join(fixture.root, "brew-link")
+	if err := os.Symlink(fixture.brew, link); err != nil {
+		t.Fatal(err)
+	}
+	fake := newFakeBrew(fixture)
+	adapter := NewHomebrewAdapter(Options{
+		BrewPaths:          []string{fixture.brew, link, fixture.brew},
+		VerifiedCacheRoots: []string{fixture.cache},
+		Command:            fake.run,
+		CommandTimeout:     time.Second,
+		MaxEntries:         100,
+	})
+
+	report := adapter.Scan(context.Background())
+	if len(report.Installations) != 1 {
+		t.Fatalf("installations = %d, want 1: %+v", len(report.Installations), report.Installations)
+	}
+	if len(proposalsByRule(report, ruleCacheArtifact)) != 1 {
+		t.Fatalf("duplicate executable double-counted: %+v", report.Proposals)
+	}
+	if !strings.Contains(strings.Join(report.Blockers, " "), "duplicate Homebrew executable") {
+		t.Fatalf("duplicate executable not reported: %v", report.Blockers)
+	}
 }
