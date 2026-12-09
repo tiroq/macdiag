@@ -20,6 +20,7 @@ type APFSContainer struct {
 	ContainerReference string `json:"ContainerReference"`
 	CapacityCeiling *uint64 `json:"CapacityCeiling"`
 	CapacityFree *uint64 `json:"CapacityFree"`
+	CapacityUsed *uint64 `json:"capacity_used_bytes"`
 	Volumes []APFSVolume `json:"Volumes"`
 }
 
@@ -46,7 +47,8 @@ func parseAPFS(list, info []byte) APFSReport {
 		r.Notes=append(r.Notes,"Data volume container reference unavailable")
 	}
 	matched:=false
-	for _, c := range r.Containers {
+	for i := range r.Containers {
+		c := &r.Containers[i]
 		if c.ContainerReference==data.APFSContainerReference && c.ContainerReference!="" {
 			r.DataContainer=c.ContainerReference
 			matched=true
@@ -54,6 +56,9 @@ func parseAPFS(list, info []byte) APFSReport {
 		if c.CapacityCeiling==nil || c.CapacityFree==nil || (c.CapacityCeiling!=nil && c.CapacityFree!=nil && *c.CapacityFree>*c.CapacityCeiling) {
 			r.State=Partial
 			r.Notes=append(r.Notes,"container capacity unavailable or inconsistent: "+c.ContainerReference)
+		} else {
+			used := *c.CapacityCeiling - *c.CapacityFree
+			c.CapacityUsed = &used
 		}
 		for _, v:=range c.Volumes {
 			if v.CapacityInUse==nil {
