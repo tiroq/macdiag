@@ -10,6 +10,7 @@ import (
 )
 
 var (
+	cleanPlan       bool
 	cleanSafe       bool
 	cleanDev        bool
 	cleanAggressive bool
@@ -50,6 +51,12 @@ var cleanCmd = &cobra.Command{
 	Short: "Clean caches or analyze disk usage",
 	Long:  `Clean regenerable caches with safety levels, or run disk usage analysis without deleting files.`,
 	RunE: func(cmd *cobra.Command, args []string) error {
+		if cleanPlan {
+			if cleanSafe || cleanDev || cleanAggressive || cleanAll || cleanDocker || cleanOllama || cleanChrome || cleanBrew || cleanXcode || cleanSystem || cleanAnalyze || cleanYes {
+				return fmt.Errorf("--plan cannot be combined with legacy cleanup levels, components, --analyze or --yes")
+			}
+			return runStorageDiscovery(cmd, cleanJSON)
+		}
 		opts, err := resolveCleanOptions(cleanFlags{
 			Safe:       cleanSafe,
 			Dev:        cleanDev,
@@ -139,8 +146,9 @@ func init() {
 	cleanCmd.Flags().BoolVar(&cleanXcode, "xcode", false, "Clean Xcode only")
 	cleanCmd.Flags().BoolVar(&cleanSystem, "system", false, "Clean macOS logs/trash only")
 
+	cleanCmd.Flags().BoolVar(&cleanPlan, "plan", false, "Discover cleanup candidates without executing any action")
 	cleanCmd.Flags().BoolVar(&cleanAnalyze, "analyze", false, "Analyze disk usage only (no deletion)")
-	cleanCmd.Flags().BoolVar(&cleanJSON, "json", false, "Output JSON (requires --analyze)")
+	cleanCmd.Flags().BoolVar(&cleanJSON, "json", false, "Output JSON (requires --analyze or --plan)")
 	cleanCmd.Flags().BoolVar(&cleanDryRun, "dry-run", false, "Show what would be deleted")
 	cleanCmd.Flags().BoolVar(&cleanYes, "yes", false, "Skip aggressive confirmation")
 	cleanCmd.Flags().BoolVar(&cleanNoColor, "no-color", false, "Disable colored output")
