@@ -31,10 +31,10 @@ func dirInode(relative string) uint64 {
 	return value
 }
 
-func testArtifact(relative string, allocated uint64) native.PipTarget {
+func testArtifact(relative string, allocated uint64) native.CacheTarget {
 	parts := strings.Split(relative, "/")
 	parent := strings.Join(parts[:len(parts)-1], "/")
-	return native.PipTarget{
+	return native.CacheTarget{
 		RelativePath:    relative,
 		FileType:        "regular",
 		Device:          1,
@@ -48,11 +48,11 @@ func testArtifact(relative string, allocated uint64) native.PipTarget {
 	}
 }
 
-func testReport(cache string, targets ...native.PipTarget) native.PipReport {
-	directories := make(map[string]native.PipDirectory)
+func testReport(cache string, targets ...native.CacheTarget) native.PipReport {
+	directories := make(map[string]native.CacheDirectory)
 	for _, target := range targets {
-		for _, ancestor := range native.WheelAncestors(target.RelativePath) {
-			directories[ancestor] = native.PipDirectory{
+		for _, ancestor := range native.PathAncestors(target.RelativePath) {
+			directories[ancestor] = native.CacheDirectory{
 				RelativePath: ancestor, Device: 1, Inode: dirInode(ancestor),
 			}
 		}
@@ -81,7 +81,7 @@ func TestBuildCreatesBoundedImmutablePlan(t *testing.T) {
 		testArtifact("wheels/"+testChain+"/one-1.0-py3-none-any.whl", 4096),
 		testArtifact("wheels/"+testChain+"/two-1.0-py3-none-any.whl", 2048),
 	)
-	report.Blocked = []native.PipBlocked{{RelativePath: "wheels/" + testChain + "/a.lock", Reason: "transient"}}
+	report.Blocked = []native.CacheBlocked{{RelativePath: "wheels/" + testChain + "/a.lock", Reason: "transient"}}
 
 	p, err := Build(now, report, time.Hour)
 	if err != nil {
@@ -137,31 +137,31 @@ func TestBuildRejectsUnsafeReports(t *testing.T) {
 		{name: "active transactions", mutate: func(r *native.PipReport) { r.ActiveTransactions = true }},
 		{name: "blockers", mutate: func(r *native.PipReport) { r.Blockers = []string{"cache unreadable"} }},
 		{name: "outside wheel shape", mutate: func(r *native.PipReport) {
-			r.Targets = []native.PipTarget{testArtifact("http-v2/aa/body", 1)}
+			r.Targets = []native.CacheTarget{testArtifact("http-v2/aa/body", 1)}
 		}},
 		{name: "parent traversal", mutate: func(r *native.PipReport) {
-			r.Targets = []native.PipTarget{testArtifact("wheels/ac/d0/../x.whl", 1)}
+			r.Targets = []native.CacheTarget{testArtifact("wheels/ac/d0/../x.whl", 1)}
 		}},
 		{name: "dot hash dir", mutate: func(r *native.PipReport) {
-			r.Targets = []native.PipTarget{testArtifact("wheels/./x.whl", 1)}
+			r.Targets = []native.CacheTarget{testArtifact("wheels/./x.whl", 1)}
 		}},
 		{name: "non-hex hash dir", mutate: func(r *native.PipReport) {
-			r.Targets = []native.PipTarget{testArtifact("wheels/AC/d0/79/8e2e/one.whl", 1)}
+			r.Targets = []native.CacheTarget{testArtifact("wheels/AC/d0/79/8e2e/one.whl", 1)}
 		}},
 		{name: "dotdot filename", mutate: func(r *native.PipReport) {
-			r.Targets = []native.PipTarget{testArtifact("wheels/ac/d0/79/8e2e/..", 1)}
+			r.Targets = []native.CacheTarget{testArtifact("wheels/ac/d0/79/8e2e/..", 1)}
 		}},
 		{name: "too deep", mutate: func(r *native.PipReport) {
-			r.Targets = []native.PipTarget{testArtifact("wheels/ac/d0/79/8e2e/aa/one.whl", 1)}
+			r.Targets = []native.CacheTarget{testArtifact("wheels/ac/d0/79/8e2e/aa/one.whl", 1)}
 		}},
 		{name: "hardlink target", mutate: func(r *native.PipReport) {
 			target := testArtifact(valid, 1)
 			target.LinkCount = 2
-			r.Targets = []native.PipTarget{target}
+			r.Targets = []native.CacheTarget{target}
 		}},
 		{name: "duplicate", mutate: func(r *native.PipReport) {
 			target := testArtifact(valid, 1)
-			r.Targets = []native.PipTarget{target, target}
+			r.Targets = []native.CacheTarget{target, target}
 		}},
 		{name: "different canonical root", mutate: func(r *native.PipReport) { r.CacheCanonicalRoot = "/tmp/other-cache" }},
 		{name: "missing directory evidence", mutate: func(r *native.PipReport) {
@@ -192,7 +192,7 @@ func TestBuildRejectsUnsafeReports(t *testing.T) {
 }
 
 func TestPlanLimit(t *testing.T) {
-	targets := make([]native.PipTarget, MaxTargets+1)
+	targets := make([]native.CacheTarget, MaxTargets+1)
 	for index := range targets {
 		targets[index] = testArtifact(fmt.Sprintf("wheels/ab/cd/ef/%02x/%06x.whl", index%256, index), 1)
 	}

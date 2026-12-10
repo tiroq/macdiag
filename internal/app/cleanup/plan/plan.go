@@ -3,6 +3,7 @@
 package plan
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -22,17 +23,32 @@ import (
 
 const (
 	// SchemaVersion identifies the serialized plan contract. Version 2 records
-	// nested wheel paths and their directory identity chains.
+	// nested cache paths and their directory identity chains.
 	SchemaVersion = 2
-	// PolicyVersion identifies executor safety semantics. Policy 2 requires
+	// PolicyVersion identifies pip executor safety semantics. Policy 2 requires
 	// nested-path ancestor revalidation and native pip inventory evidence.
 	PolicyVersion = "2"
+	// ChromePolicyVersion identifies chrome executor safety semantics. Policy 1
+	// requires a verified Chrome cache root, a strict generated-cache entry
+	// shape and browser inactivity at apply.
+	ChromePolicyVersion = "1"
 	// DefaultTTL bounds how long a plan may be applied.
 	DefaultTTL = 15 * time.Minute
-	// MaxTargets bounds one plan independently of inventory budgets.
+	// MaxTargets bounds one pip plan independently of inventory budgets.
 	MaxTargets = 10000
-	// maxPlanBytes bounds a plan read from disk.
-	maxPlanBytes = 16 << 20
+	// MaxChromeTargets bounds one Chrome plan. Chrome's generated caches hold
+	// roughly 110k entry files on a long-lived profile, so the bound is larger
+	// while staying a bound.
+	MaxChromeTargets = 150000
+	// ChromeBatchSize bounds how many Chrome targets between ancestor and
+	// marker revalidation passes. A 100k-entry leaf re-read once per 256
+	// unlinks stays linear; the cost of the residual window is bounded to 256
+	// removals after a directory stops being marker-free.
+	ChromeBatchSize = 256
+	// planByteCeiling is the largest plan document Load reads before deciding
+	// on the product-specific limit.
+	planByteCeiling = 64 << 20
+	maxPipPlanBytes = 16 << 20
 )
 
 var (
@@ -51,10 +67,62 @@ var (
 
 var planIDPattern = regexp.MustCompile(`^plan-[0-9a-f]{16}$`)
 
-// validTargetPath accepts exactly wheels/<hex>{1,4}/<name>.whl. The shape is
-// shared with discovery so nested pip paths pass the same gate everywhere.
-func validTargetPath(relative string) bool {
-	return native.IsWheelRelativePath(relative)
+// productPolicy is the per-product execution policy. A plan is executable only
+// when its product, policy version and target shapes match one entry here.
+type productPolicy struct {
+	version       string
+	preconditions []string
+	maxTargets    int
+	maxPlanBytes  int64
+	// validTarget accepts exactly the removable path shapes of the product.
+	// Discovery and execution share it so a path never passes one and not the
+	// other.
+	validTarget func(string) bool
+	validDir    func(string) bool
+	ancestors   func(string) []string
+	activity    func(context.Context) (bool, error)
+	verifyRoot  func(context.Context, string) (bool, error)
+	// batchSize is the number of targets between ancestor and marker
+	// revalidation passes. Pip wheels live in tiny per-hash directories, so
+	// every unlink is revalidated; a Chrome cache leaf holds ~100k entries, so
+	// revalidating per target would re-read the whole leaf per unlink.
+	batchSize int
+}
+
+var pipPolicy = productPolicy{
+	version:       PolicyVersion,
+	preconditions: pipPreconditions,
+	maxTargets:    MaxTargets,
+	maxPlanBytes:  maxPipPlanBytes,
+	validTarget:   native.IsWheelRelativePath,
+	validDir:      native.IsWheelDirectoryPath,
+	ancestors:     native.PathAncestors,
+	activity:      native.DetectPipActivity,
+	verifyRoot:    verifyPipRoot,
+	batchSize:     1,
+}
+
+var chromePolicy = productPolicy{
+	version:       ChromePolicyVersion,
+	preconditions: chromePreconditions,
+	maxTargets:    MaxChromeTargets,
+	maxPlanBytes:  planByteCeiling,
+	validTarget:   native.IsChromeCacheEntryPath,
+	validDir:      native.IsChromeCacheDirectoryPath,
+	ancestors:     native.PathAncestors,
+	activity:      native.DetectChromeActivity,
+	verifyRoot:    verifyChromeRoot,
+	batchSize:     ChromeBatchSize,
+}
+
+func policyFor(product string) (productPolicy, bool) {
+	switch product {
+	case native.PipProduct:
+		return pipPolicy, true
+	case native.ChromeProduct:
+		return chromePolicy, true
+	}
+	return productPolicy{}, false
 }
 
 // Target is one exact wheel-cache file identity captured at plan time.
@@ -116,7 +184,7 @@ type Plan struct {
 	Digest string `json:"digest"`
 }
 
-var planPreconditions = []string{
+var pipPreconditions = []string{
 	"exactly one verified pip cache root produced the plan",
 	"plan integrity digest revalidated at apply",
 	"plan expiration revalidated at apply",
@@ -129,39 +197,108 @@ var planPreconditions = []string{
 	"only <cache>/wheels/<hex>/.../<file>.whl is removed; no directory, origin.json, HTTP cache, environment, installed package or configuration is touched",
 }
 
+var chromePreconditions = []string{
+	"exactly one verified Google Chrome cache root produced the plan",
+	"plan integrity digest revalidated at apply",
+	"plan expiration revalidated at apply",
+	"exact plan confirmation supplied at apply",
+	"cache root canonical boundary, device and inode revalidated at apply",
+	"no Google Chrome process or helper is running at apply; the browser is never quit or signalled",
+	"every target is a generated cache entry (<16 hex>_<stream>) directly inside Cache/Cache_Data or Code Cache/js|wasm",
+	"every target revalidated: regular single-link file, expected parent, device, inode, size and modification time",
+	"every ancestor directory revalidated: real directory, unchanged device and inode, no symlink",
+	"only verified cache entry files are removed; cookies, passwords, history, bookmarks, IndexedDB, Local Storage, Service Workers, extensions, profiles, GPUCache, AI models, Application Support data and cache index files are untouched",
+}
+
+// scanInput is the product-neutral subset of an adapter report a plan needs.
+type scanInput struct {
+	Product        string
+	AdapterID      string
+	AdapterVersion string
+	State          native.State
+	Blockers       []string
+	Active         bool
+	CacheRoot      string
+	CanonicalRoot  string
+	CacheDevice    uint64
+	CacheInode     uint64
+	Targets        []native.CacheTarget
+	Directories    []native.CacheDirectory
+	Blocked        []native.CacheBlocked
+}
+
 // Build converts a verified pip report into a plan. It refuses ambiguous,
 // incomplete or unsafe reports and never mutates the cache.
 func Build(now time.Time, report native.PipReport, ttl time.Duration) (Plan, error) {
+	return build(now, scanInput{
+		Product:        report.Product,
+		AdapterID:      report.AdapterID,
+		AdapterVersion: report.AdapterVersion,
+		State:          report.State,
+		Blockers:       report.Blockers,
+		Active:         report.ActiveTransactions,
+		CacheRoot:      report.CacheRoot,
+		CanonicalRoot:  report.CacheCanonicalRoot,
+		CacheDevice:    report.CacheDevice,
+		CacheInode:     report.CacheInode,
+		Targets:        report.Targets,
+		Directories:    report.Directories,
+		Blocked:        report.Blocked,
+	}, ttl)
+}
+
+// BuildChrome converts a verified Chrome cache report into a plan. A running
+// browser is not a viable plan base: its cache changes under the scan.
+func BuildChrome(now time.Time, report native.ChromeReport, ttl time.Duration) (Plan, error) {
+	return build(now, scanInput{
+		Product:        report.Product,
+		AdapterID:      report.AdapterID,
+		AdapterVersion: report.AdapterVersion,
+		State:          report.State,
+		Blockers:       report.Blockers,
+		Active:         report.BrowserActive,
+		CacheRoot:      report.CacheRoot,
+		CanonicalRoot:  report.CanonicalRoot,
+		CacheDevice:    report.CacheDevice,
+		CacheInode:     report.CacheInode,
+		Targets:        report.Targets,
+		Directories:    report.Directories,
+		Blocked:        report.Blocked,
+	}, ttl)
+}
+
+func build(now time.Time, in scanInput, ttl time.Duration) (Plan, error) {
 	if ttl <= 0 {
 		ttl = DefaultTTL
 	}
-	if report.Product != native.PipProduct || report.AdapterID != native.PipAdapterID {
-		return Plan{}, fmt.Errorf("%w: product %q adapter %q", ErrPlanProduct, report.Product, report.AdapterID)
+	pol, ok := policyFor(in.Product)
+	if !ok || in.AdapterID != in.Product {
+		return Plan{}, fmt.Errorf("%w: product %q adapter %q", ErrPlanProduct, in.Product, in.AdapterID)
 	}
-	if report.State != native.StateDetected {
-		return Plan{}, fmt.Errorf("%w: pip state is %s: %s", ErrPlanInvalid, report.State, strings.Join(report.Blockers, "; "))
+	if in.State != native.StateDetected {
+		return Plan{}, fmt.Errorf("%w: %s state is %s: %s", ErrPlanInvalid, in.Product, in.State, strings.Join(in.Blockers, "; "))
 	}
-	if report.ActiveTransactions {
-		return Plan{}, fmt.Errorf("%w: active pip cache transaction evidence", ErrPlanInvalid)
+	if in.Active {
+		return Plan{}, fmt.Errorf("%w: active %s cache activity evidence", ErrPlanInvalid, in.Product)
 	}
-	if len(report.Blockers) > 0 {
-		return Plan{}, fmt.Errorf("%w: %s", ErrPlanInvalid, strings.Join(report.Blockers, "; "))
+	if len(in.Blockers) > 0 {
+		return Plan{}, fmt.Errorf("%w: %s", ErrPlanInvalid, strings.Join(in.Blockers, "; "))
 	}
-	if report.CacheRoot == "" || report.CacheCanonicalRoot == "" || !filepath.IsAbs(report.CacheCanonicalRoot) {
+	if in.CacheRoot == "" || in.CanonicalRoot == "" || !filepath.IsAbs(in.CanonicalRoot) {
 		return Plan{}, fmt.Errorf("%w: cache root unresolved", ErrPlanInvalid)
 	}
-	if filepath.Clean(report.CacheRoot) != filepath.Clean(report.CacheCanonicalRoot) {
+	if filepath.Clean(in.CacheRoot) != filepath.Clean(in.CanonicalRoot) {
 		return Plan{}, fmt.Errorf("%w: cache root is not canonical", ErrPlanInvalid)
 	}
-	if len(report.Targets) > MaxTargets {
-		return Plan{}, fmt.Errorf("%w: %d targets exceed %d", ErrPlanLimit, len(report.Targets), MaxTargets)
+	if len(in.Targets) > pol.maxTargets {
+		return Plan{}, fmt.Errorf("%w: %d targets exceed %d", ErrPlanLimit, len(in.Targets), pol.maxTargets)
 	}
-	if len(report.Targets) == 0 {
-		return Plan{}, fmt.Errorf("%w: verified pip wheel inventory contains no removable wheel", ErrNoEligibleTargets)
+	if len(in.Targets) == 0 {
+		return Plan{}, fmt.Errorf("%w: verified %s cache inventory contains no removable file", ErrNoEligibleTargets, in.Product)
 	}
 
-	reported := make([]Directory, 0, len(report.Directories))
-	for _, dir := range report.Directories {
+	reported := make([]Directory, 0, len(in.Directories))
+	for _, dir := range in.Directories {
 		reported = append(reported, Directory{
 			RelativePath: filepath.ToSlash(dir.RelativePath),
 			Device:       dir.Device,
@@ -173,24 +310,24 @@ func Build(now time.Time, report native.PipReport, ttl time.Duration) (Plan, err
 		SchemaVersion:       SchemaVersion,
 		CreatedAt:           now.UTC(),
 		ExpiresAt:           now.UTC().Add(ttl),
-		Product:             report.Product,
-		AdapterID:           report.AdapterID,
-		AdapterVersion:      report.AdapterVersion,
-		PolicyVersion:       PolicyVersion,
-		CacheRoot:           report.CacheRoot,
-		CacheCanonicalRoot:  report.CacheCanonicalRoot,
-		CacheDevice:         report.CacheDevice,
-		CacheInode:          report.CacheInode,
-		Preconditions:       append([]string{}, planPreconditions...),
-		Targets:             make([]Target, 0, len(report.Targets)),
-		Blocked:             make([]BlockedOperation, 0, len(report.Blocked)),
+		Product:             in.Product,
+		AdapterID:           in.AdapterID,
+		AdapterVersion:      in.AdapterVersion,
+		PolicyVersion:       pol.version,
+		CacheRoot:           in.CacheRoot,
+		CacheCanonicalRoot:  in.CanonicalRoot,
+		CacheDevice:         in.CacheDevice,
+		CacheInode:          in.CacheInode,
+		Preconditions:       append([]string{}, pol.preconditions...),
+		Targets:             make([]Target, 0, len(in.Targets)),
+		Blocked:             make([]BlockedOperation, 0, len(in.Blocked)),
 		EstimatedReclaimMin: 0,
 		ReclaimBasis:        "conditional upper bound from observed st_blocks*512; APFS free-space delta, clones, snapshots and concurrent activity are not predicted",
 	}
-	seen := make(map[string]struct{}, len(report.Targets))
-	for _, target := range report.Targets {
-		if !validTargetPath(target.RelativePath) {
-			return Plan{}, fmt.Errorf("%w: target outside wheel cache shape: %q", ErrPlanInvalid, target.RelativePath)
+	seen := make(map[string]struct{}, len(in.Targets))
+	for _, target := range in.Targets {
+		if !pol.validTarget(target.RelativePath) {
+			return Plan{}, fmt.Errorf("%w: target outside the %s cache shape: %q", ErrPlanInvalid, in.Product, target.RelativePath)
 		}
 		if target.LinkCount != 1 || target.FileType != "regular" {
 			return Plan{}, fmt.Errorf("%w: target identity is not a single-link regular file: %q", ErrPlanInvalid, target.RelativePath)
@@ -216,15 +353,15 @@ func Build(now time.Time, report native.PipReport, ttl time.Duration) (Plan, err
 			ModTimeUnixNano: target.ModTimeUnixNano,
 		})
 	}
-	for _, blocked := range report.Blocked {
+	for _, blocked := range in.Blocked {
 		p.Blocked = append(p.Blocked, BlockedOperation{RelativePath: blocked.RelativePath, Reason: blocked.Reason})
 	}
-	directories, err := chainDirectories(p.CacheDevice, p.Targets, reported)
+	directories, err := chainDirectories(p.CacheDevice, p.Targets, reported, pol)
 	if err != nil {
 		return Plan{}, err
 	}
 	p.Directories = directories
-	if free, err := FreeBytes(report.CacheCanonicalRoot); err == nil {
+	if free, err := FreeBytes(in.CanonicalRoot); err == nil {
 		p.FreeBytesBefore = &free
 	}
 
@@ -243,11 +380,11 @@ func planIDFor(digest string) string { return "plan-" + digest[:16] }
 // directory identities and returns only the directories that contain a target.
 // Every ancestor must be present, on the cache device, and the immediate parent
 // must match the target's recorded parent identity.
-func chainDirectories(cacheDevice uint64, targets []Target, reported []Directory) ([]Directory, error) {
+func chainDirectories(cacheDevice uint64, targets []Target, reported []Directory, pol productPolicy) ([]Directory, error) {
 	index := make(map[string]Directory, len(reported))
 	for _, dir := range reported {
-		if !native.IsWheelDirectoryPath(dir.RelativePath) {
-			return nil, fmt.Errorf("%w: directory outside wheel cache shape: %q", ErrPlanInvalid, dir.RelativePath)
+		if !pol.validDir(dir.RelativePath) {
+			return nil, fmt.Errorf("%w: directory outside the verified cache shape: %q", ErrPlanInvalid, dir.RelativePath)
 		}
 		if dir.Device == 0 || dir.Inode == 0 || dir.Device != cacheDevice {
 			return nil, fmt.Errorf("%w: directory identity is incomplete or on another device: %q", ErrPlanInvalid, dir.RelativePath)
@@ -263,7 +400,7 @@ func chainDirectories(cacheDevice uint64, targets []Target, reported []Directory
 		if target.Device != cacheDevice || target.ParentDevice != cacheDevice {
 			return nil, fmt.Errorf("%w: target is not on the cache device: %q", ErrPlanInvalid, target.RelativePath)
 		}
-		ancestors := native.WheelAncestors(target.RelativePath)
+		ancestors := pol.ancestors(target.RelativePath)
 		if len(ancestors) == 0 {
 			return nil, fmt.Errorf("%w: target has no directory chain: %q", ErrPlanInvalid, target.RelativePath)
 		}
@@ -308,10 +445,11 @@ func (p Plan) ValidateFormat() error {
 	if p.SchemaVersion != SchemaVersion {
 		return fmt.Errorf("%w: schema %d", ErrPlanInvalid, p.SchemaVersion)
 	}
-	if p.Product != native.PipProduct || p.AdapterID != native.PipAdapterID {
+	pol, ok := policyFor(p.Product)
+	if !ok || p.AdapterID != p.Product {
 		return fmt.Errorf("%w: product %q adapter %q", ErrPlanProduct, p.Product, p.AdapterID)
 	}
-	if p.PolicyVersion != PolicyVersion {
+	if p.PolicyVersion != pol.version {
 		return fmt.Errorf("%w: policy version %q", ErrPlanInvalid, p.PolicyVersion)
 	}
 	if !planIDPattern.MatchString(p.PlanID) {
@@ -323,7 +461,7 @@ func (p Plan) ValidateFormat() error {
 	if filepath.Clean(p.CacheCanonicalRoot) != filepath.Clean(p.CacheRoot) {
 		return fmt.Errorf("%w: cache root is not canonical", ErrPlanInvalid)
 	}
-	if len(p.Targets) > MaxTargets {
+	if len(p.Targets) > pol.maxTargets {
 		return fmt.Errorf("%w: %d targets", ErrPlanLimit, len(p.Targets))
 	}
 	if len(p.Targets) == 0 {
@@ -332,7 +470,7 @@ func (p Plan) ValidateFormat() error {
 	var total uint64
 	seen := make(map[string]struct{}, len(p.Targets))
 	for _, target := range p.Targets {
-		if !validTargetPath(target.RelativePath) {
+		if !pol.validTarget(target.RelativePath) {
 			return fmt.Errorf("%w: target shape %q", ErrPlanInvalid, target.RelativePath)
 		}
 		if target.LinkCount != 1 || target.FileType != "regular" {
@@ -350,7 +488,7 @@ func (p Plan) ValidateFormat() error {
 	if total != p.EstimatedReclaimMax {
 		return fmt.Errorf("%w: reclaim estimate does not match targets", ErrPlanInvalid)
 	}
-	directories, err := chainDirectories(p.CacheDevice, p.Targets, p.Directories)
+	directories, err := chainDirectories(p.CacheDevice, p.Targets, p.Directories, pol)
 	if err != nil {
 		return err
 	}
@@ -447,6 +585,10 @@ func (s Store) Save(p Plan) (string, error) {
 	if err != nil {
 		return "", err
 	}
+	pol, _ := policyFor(p.Product)
+	if int64(len(data)) > pol.maxPlanBytes {
+		return "", fmt.Errorf("%w: plan document exceeds %d bytes", ErrPlanLimit, pol.maxPlanBytes)
+	}
 	tmp, err := os.CreateTemp(s.Dir, ".plan-*.tmp")
 	if err != nil {
 		return "", err
@@ -502,12 +644,12 @@ func (s Store) Load(id string) (Plan, error) {
 		return Plan{}, err
 	}
 	defer file.Close()
-	data, err := io.ReadAll(io.LimitReader(file, maxPlanBytes+1))
+	data, err := io.ReadAll(io.LimitReader(file, planByteCeiling+1))
 	if err != nil {
 		return Plan{}, err
 	}
-	if len(data) > maxPlanBytes {
-		return Plan{}, fmt.Errorf("%w: plan file exceeds %d bytes", ErrPlanLimit, maxPlanBytes)
+	if len(data) > planByteCeiling {
+		return Plan{}, fmt.Errorf("%w: plan file exceeds %d bytes", ErrPlanLimit, planByteCeiling)
 	}
 	var p Plan
 	if err := json.Unmarshal(data, &p); err != nil {
@@ -515,6 +657,9 @@ func (s Store) Load(id string) (Plan, error) {
 	}
 	if p.PlanID != id {
 		return Plan{}, fmt.Errorf("%w: plan id mismatch", ErrPlanInvalid)
+	}
+	if pol, ok := policyFor(p.Product); ok && int64(len(data)) > pol.maxPlanBytes {
+		return Plan{}, fmt.Errorf("%w: plan document exceeds %d bytes", ErrPlanLimit, pol.maxPlanBytes)
 	}
 	if err := p.ValidateFormat(); err != nil {
 		return Plan{}, err

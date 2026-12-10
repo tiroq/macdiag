@@ -117,9 +117,11 @@ func TestCleanCommandSafetyMatrix(t *testing.T) {
 		{name: "proposals json is read-only native discovery", args: []string{"--proposals", "--json"}, wantProposals: true},
 		{name: "proposals pip", args: []string{"--proposals", "--product", "pip"}, wantProposals: true, wantProduct: "pip"},
 		{name: "proposals homebrew", args: []string{"--proposals", "--product", "homebrew"}, wantProposals: true, wantProduct: "homebrew"},
+		{name: "proposals chrome", args: []string{"--proposals", "--product", "chrome"}, wantProposals: true, wantProduct: "chrome"},
 		{name: "plan pip", args: []string{"--plan", "--product", "pip"}, wantPlan: true, wantProduct: "pip"},
 		{name: "plan homebrew dispatched to planner", args: []string{"--plan", "--product", "homebrew"}, wantPlan: true, wantProduct: "homebrew"},
 		{name: "plan pip json", args: []string{"--plan", "--product", "pip", "--json"}, wantPlan: true, wantProduct: "pip"},
+		{name: "plan chrome", args: []string{"--plan", "--product", "chrome"}, wantPlan: true, wantProduct: "chrome"},
 		{name: "apply with exact confirm", args: []string{"--apply", "plan-0123456789abcdef", "--confirm", "plan-0123456789abcdef"}, wantApply: true},
 		{name: "apply without confirm reaches confirmation gate", args: []string{"--apply", "plan-0123456789abcdef"}, wantApply: true},
 

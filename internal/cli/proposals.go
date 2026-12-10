@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/spf13/cobra"
@@ -119,7 +120,58 @@ var runNativeProposals = func(cmd *cobra.Command, product string, jsonOutput boo
 		}
 		return nil
 
+	case native.ChromeAdapterID:
+		report := native.NewChromeAdapter(native.ChromeOptions{}).Scan(ctx)
+		if jsonOutput {
+			encoder := json.NewEncoder(out)
+			encoder.SetIndent("", "  ")
+			return encoder.Encode(report)
+		}
+		fmt.Fprintln(out, "Chrome generated-cache proposals (read-only; execution requires clean --plan --product chrome)")
+		fmt.Fprintf(out, "Adapter: %s v%s state=%s\n", report.AdapterID, report.AdapterVersion, report.State)
+		fmt.Fprintf(out, "App bundle: %s installed=%t\n", report.AppPath, report.AppInstalled)
+		fmt.Fprintf(out, "Cache root: %s\n", report.CanonicalRoot)
+		for _, profile := range report.Profiles {
+			fmt.Fprintf(out, "Profile: %s cache_dirs=%s targets=%d allocated=%d\n",
+				profile.Name, strings.Join(profile.CacheDirectories, ","), profile.Targets, profile.Allocated)
+			if len(profile.PreservedEntries) > 0 {
+				fmt.Fprintln(out, "  preserved:", strings.Join(profile.PreservedEntries, ", "))
+			}
+			for _, blocker := range profile.Blockers {
+				fmt.Fprintln(out, "  blocker:", blocker)
+			}
+		}
+		var planned uint64
+		for _, target := range report.Targets {
+			planned += target.Allocated
+		}
+		fmt.Fprintf(out, "Supported scope: %s\n", strings.Join(report.SupportedScope, "; "))
+		fmt.Fprintf(out, "Preserved: %s\n", strings.Join(report.PreservedScope, "; "))
+		for _, process := range report.ActiveProcesses {
+			fmt.Fprintf(out, "  running pid=%d %s\n", process.PID, process.Command)
+		}
+		for _, blocked := range report.Blocked {
+			fmt.Fprintf(out, "  blocked %s: %s\n", blocked.RelativePath, blocked.Reason)
+		}
+		for _, object := range report.UnknownObjects {
+			fmt.Fprintf(out, "  unknown [%s] %s: %s\n", object.Kind, object.RelativePath, object.Reason)
+		}
+		for _, root := range report.ProtectedRoots {
+			fmt.Fprintln(out, "Protected (never scanned):", root)
+		}
+		for _, blocker := range report.Blockers {
+			fmt.Fprintln(out, "Blocker:", blocker)
+		}
+		fmt.Fprintf(out, "Targets: %d; blocked: %d; conditional upper reclaim: %d bytes; deletion performed: false\n",
+			len(report.Targets), len(report.Blocked), planned)
+		if report.BrowserActive {
+			fmt.Fprintln(out, "Status: browser_active (quit Google Chrome before planning or applying)")
+		} else if report.State == native.StateDetected && len(report.Targets) == 0 {
+			fmt.Fprintln(out, "Status: no_eligible_targets (verified generated-cache inventory is empty)")
+		}
+		return nil
+
 	default:
-		return fmt.Errorf("unsupported cleanup product %q: supported products are pip and homebrew", product)
+		return fmt.Errorf("unsupported cleanup product %q: supported products are pip, chrome and homebrew", product)
 	}
 }

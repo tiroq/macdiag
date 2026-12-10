@@ -88,7 +88,7 @@ func reportFor(t *testing.T, cache string, paths ...string) native.PipReport {
 			t.Fatal(err)
 		}
 		relative = filepath.ToSlash(relative)
-		for _, ancestor := range native.WheelAncestors(relative) {
+		for _, ancestor := range native.PathAncestors(relative) {
 			if _, done := directories[ancestor]; done {
 				continue
 			}
@@ -101,7 +101,7 @@ func reportFor(t *testing.T, cache string, paths ...string) native.PipReport {
 			if !ok {
 				t.Fatal("directory metadata unavailable")
 			}
-			report.Directories = append(report.Directories, native.PipDirectory{
+			report.Directories = append(report.Directories, native.CacheDirectory{
 				Path: filepath.Join(cache, filepath.FromSlash(ancestor)), RelativePath: ancestor,
 				Device: uint64(dirStat.Dev), Inode: uint64(dirStat.Ino),
 			})
@@ -122,7 +122,7 @@ func reportFor(t *testing.T, cache string, paths ...string) native.PipReport {
 		if !ok {
 			t.Fatal("parent metadata unavailable")
 		}
-		report.Targets = append(report.Targets, native.PipTarget{
+		report.Targets = append(report.Targets, native.CacheTarget{
 			Path:            path,
 			RelativePath:    relative,
 			FileType:        "regular",
@@ -507,5 +507,100 @@ func TestApplyRepeatedExecutionRejected(t *testing.T) {
 	report, err := Apply(context.Background(), f.plan, f.options())
 	if !errors.Is(err, ErrSafetyRejected) || report.Status != "rejected" {
 		t.Fatalf("repeated apply should reject, got %v", err)
+	}
+}
+
+// TestApplyStopsWhenActivityStartsMidExecution proves the executor does not
+// rely on the activity checks taken before mutation: a package manager starting
+// after the first removal stops the remaining operations.
+func TestApplyStopsWhenActivityStartsMidExecution(t *testing.T) {
+	f := newApplyFixture(t)
+	opts := f.options()
+	clock := f.now
+	probes := 0
+	opts.now = func() time.Time { return clock }
+	opts.activity = func(context.Context) (bool, error) {
+		probes++
+		return probes > 2, nil
+	}
+	removed := 0
+	opts.remove = func(root *os.Root, name string) error {
+		if err := root.Remove(name); err != nil {
+			return err
+		}
+		removed++
+		clock = clock.Add(time.Second)
+		return nil
+	}
+	report, err := Apply(context.Background(), f.plan, opts)
+	if !errors.Is(err, ErrPartialExecution) {
+		t.Fatalf("expected partial execution, got %v", err)
+	}
+	if removed != 1 || report.Executed != 1 || report.Skipped != 1 || report.Failed != 0 {
+		t.Fatalf("executor did not stop after the browser started: %+v", report)
+	}
+	if !strings.Contains(report.StopReason, "activity detected during removal") {
+		t.Fatalf("stop reason = %q", report.StopReason)
+	}
+	if _, err := os.Stat(f.two); err != nil {
+		t.Fatalf("remaining target must be preserved: %v", err)
+	}
+	if report.Operations[len(report.Operations)-1].Status != "skipped" {
+		t.Fatalf("remaining operation must be reported as skipped: %+v", report.Operations)
+	}
+}
+
+// TestApplyFailsClosedWhenActivityProbeFailsMidExecution proves an unprovable
+// inactivity state during removal stops further operations.
+func TestApplyFailsClosedWhenActivityProbeFailsMidExecution(t *testing.T) {
+	f := newApplyFixture(t)
+	opts := f.options()
+	clock := f.now
+	probes := 0
+	opts.now = func() time.Time { return clock }
+	opts.activity = func(context.Context) (bool, error) {
+		probes++
+		if probes > 2 {
+			return false, errors.New("ps unavailable")
+		}
+		return false, nil
+	}
+	opts.remove = func(root *os.Root, name string) error {
+		if err := root.Remove(name); err != nil {
+			return err
+		}
+		clock = clock.Add(time.Second)
+		return nil
+	}
+	report, err := Apply(context.Background(), f.plan, opts)
+	if !errors.Is(err, ErrPartialExecution) {
+		t.Fatalf("expected partial execution, got %v", err)
+	}
+	if report.Executed != 1 || report.Skipped != 1 || !strings.Contains(report.StopReason, "cannot be disproven") {
+		t.Fatalf("probe failure must fail closed: %+v", report)
+	}
+	if _, err := os.Stat(f.two); err != nil {
+		t.Fatalf("remaining target must be preserved: %v", err)
+	}
+}
+
+// TestApplyKeepsRevalidatingEveryPipTarget pins the pip batch policy: each
+// wheel unlink is still preceded by its own ancestor and marker revalidation.
+func TestApplyKeepsRevalidatingEveryPipTarget(t *testing.T) {
+	if got := pipPolicy.batchSize; got != 1 {
+		t.Fatalf("pip batch size = %d, want per-target revalidation", got)
+	}
+	f := newApplyFixture(t)
+	marker := filepath.Join(filepath.Dir(f.two), "two.whl.tmp")
+	opts := f.options()
+	opts.remove = func(root *os.Root, name string) error {
+		if err := root.Remove(name); err != nil {
+			return err
+		}
+		return os.WriteFile(marker, nil, 0o644)
+	}
+	report, err := Apply(context.Background(), f.plan, opts)
+	if !errors.Is(err, ErrPartialExecution) || report.Executed != 1 || report.Skipped != 1 {
+		t.Fatalf("marker must block the next pip target in the same run: %v %+v", err, report)
 	}
 }

@@ -167,6 +167,7 @@ Read-only native product proposals (non-executable):
 ```bash
 ./bin/macdiag clean --proposals
 ./bin/macdiag clean --proposals --product pip
+./bin/macdiag clean --proposals --product chrome
 ./bin/macdiag clean --proposals --product homebrew
 ./bin/macdiag clean --proposals --json
 ```
@@ -184,6 +185,27 @@ installed pip itself lists are removed. HTTP cache, `origin.json`,
 environments, installed packages and configuration are preserved. An empty
 verified inventory is a `no_eligible_targets` no-op: no plan is saved and no
 Apply command is printed.
+
+Plan and apply a bounded Chrome generated-cache cleanup the same way:
+
+```bash
+./bin/macdiag clean --plan --product chrome
+./bin/macdiag clean --apply plan-0123456789abcdef --confirm plan-0123456789abcdef
+```
+
+Only generated cache entry files (`<16 hex>_<stream>`) inside
+`~/Library/Caches/Google/Chrome/<profile>/Cache/Cache_Data` and
+`Code Cache/{js,wasm}` are eligible. Chrome must not be running: the executor
+re-checks for any Chrome process or helper before removal and again at every
+batch boundary, stops the remaining work when one appears (or when the check
+cannot be made), and never quits or signals the browser. Cookies, passwords,
+history, bookmarks, IndexedDB, Local Storage, Service Workers, extensions,
+profiles, AI models, `GPUCache`, `Storage`, `image_cache`, cache index files and
+Application Support data are preserved. The Chromium cache index is left in
+place; it is rebuilt from the remaining entry files on the next browser start.
+Removal is batched, so per-target cost is constant instead of re-reading the
+cache leaf before every unlink: a full profile with ~110k eligible entries is a
+bounded run of tens of seconds rather than a quadratic one.
 
 Read-only disk usage analysis:
 
@@ -207,12 +229,12 @@ designed. This is enforced in code, not by a confirmation prompt.
 - `macdiag clean` performs read-only storage discovery, not legacy cleanup.
 - `clean --plan` without `--product`, `clean --proposals`, `clean --analyze` and
   `analyze` remain read-only.
-- `clean --plan --product pip` writes a bounded, expiring, digest-protected
-  plan and deletes nothing.
+- `clean --plan --product pip|chrome` writes a bounded, expiring,
+  digest-protected plan and deletes nothing.
 - `clean --apply <plan-id> --confirm <plan-id>` is the only mutation path. It
   revalidates digest, expiry, cache boundary, target identities, hardlinks,
-  symlinks, transient markers and concurrent pip activity before removing
-  verified wheel-cache files.
+  symlinks, transient markers and concurrent activity before removing verified
+  cache files. For Chrome it also refuses while any browser process exists.
 - `analyze --deep` is unchanged.
 - `--safe`, `--dev`, `--aggressive`, `--all`, `--docker`, `--ollama`,
   `--chrome`, `--brew`, `--xcode`, `--system`, `--yes` and `--dry-run` return

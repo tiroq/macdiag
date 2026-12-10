@@ -62,9 +62,10 @@ func IsWheelDirectoryPath(relative string) bool {
 	return true
 }
 
-// WheelAncestors lists every wheel-cache directory containing relative, from
-// wheels down to the immediate parent. Callers validate the path first.
-func WheelAncestors(relative string) []string {
+// PathAncestors lists every cache directory containing relative, from the
+// first component down to the immediate parent. Callers validate the path
+// shape first.
+func PathAncestors(relative string) []string {
 	parts := strings.Split(relative, "/")
 	if len(parts) < 2 {
 		return nil
@@ -111,8 +112,8 @@ type PipInterpreter struct {
 	Blockers           []string `json:"blockers,omitempty"`
 }
 
-// PipTarget is one verified wheel-cache file. It is never an HTTP cache entry.
-type PipTarget struct {
+// CacheTarget is one verified cache file identity observed during inventory.
+type CacheTarget struct {
 	Path            string `json:"path"`
 	RelativePath    string `json:"relative_path"`
 	Device          uint64 `json:"device"`
@@ -126,17 +127,17 @@ type PipTarget struct {
 	FileType        string `json:"file_type"`
 }
 
-// PipDirectory is one verified directory in a wheel-cache chain. Plans record
+// CacheDirectory is one verified directory in a cache-path chain. Plans record
 // them so the executor can detect replaced ancestors.
-type PipDirectory struct {
+type CacheDirectory struct {
 	Path         string `json:"path"`
 	RelativePath string `json:"relative_path"`
 	Device       uint64 `json:"device"`
 	Inode        uint64 `json:"inode"`
 }
 
-// PipBlocked is a wheel-cache object inventory refused to make removable.
-type PipBlocked struct {
+// CacheBlocked is a cache object inventory refused to make removable.
+type CacheBlocked struct {
 	Path         string `json:"path"`
 	RelativePath string `json:"relative_path"`
 	Reason       string `json:"reason"`
@@ -158,10 +159,10 @@ type PipReport struct {
 	CacheInode         uint64           `json:"cache_inode,omitempty"`
 	WheelRoot          string           `json:"wheel_root,omitempty"`
 	HTTPCacheRoot      string           `json:"http_cache_root,omitempty"`
-	Targets            []PipTarget      `json:"targets"`
-	Directories        []PipDirectory   `json:"directories,omitempty"`
+	Targets            []CacheTarget    `json:"targets"`
+	Directories        []CacheDirectory `json:"directories,omitempty"`
 	UnknownObjects     []UnknownObject  `json:"unknown_objects,omitempty"`
-	Blocked            []PipBlocked     `json:"blocked_operations,omitempty"`
+	Blocked            []CacheBlocked   `json:"blocked_operations,omitempty"`
 	ProtectedRoots     []string         `json:"protected_roots,omitempty"`
 	ActiveTransactions bool             `json:"active_transactions"`
 	Blockers           []string         `json:"blockers,omitempty"`
@@ -215,7 +216,7 @@ func (a *PipAdapter) Scan(ctx context.Context) PipReport {
 		Product:        PipProduct,
 		State:          StateMissing,
 		Interpreters:   []PipInterpreter{},
-		Targets:        []PipTarget{},
+		Targets:        []CacheTarget{},
 		Evidence: []Evidence{
 			{Key: "command_environment", Value: strings.Join(pipCommandEnvironment, " "), Source: "adapter policy"},
 			{Key: "inventory_scope", Value: "<pip cache dir>/wheels only; http cache never inventoried", Source: "adapter policy"},
@@ -598,10 +599,10 @@ func oneLine(text string) string {
 }
 
 type pipScan struct {
-	targets     []PipTarget
-	blocked     []PipBlocked
+	targets     []CacheTarget
+	blocked     []CacheBlocked
 	unknown     []UnknownObject
-	directories []PipDirectory
+	directories []CacheDirectory
 	observed    map[string]struct{}
 	active      bool
 	state       State
@@ -615,8 +616,8 @@ type pipScan struct {
 // directories are recorded but never removal targets.
 func (a *PipAdapter) scanWheels(ctx context.Context, wheelRoot string, wheelDevice uint64, nativePaths map[string]struct{}) pipScan {
 	scan := pipScan{
-		targets: []PipTarget{}, blocked: []PipBlocked{}, unknown: []UnknownObject{},
-		directories: []PipDirectory{}, observed: make(map[string]struct{}), state: StateDetected,
+		targets: []CacheTarget{}, blocked: []CacheBlocked{}, unknown: []UnknownObject{},
+		directories: []CacheDirectory{}, observed: make(map[string]struct{}), state: StateDetected,
 	}
 	markPartial := func(note string) {
 		scan.state = StatePartial
@@ -649,7 +650,7 @@ func (a *PipAdapter) scanWheels(ctx context.Context, wheelRoot string, wheelDevi
 		markPartial("wheel cache root is on an unexpected device")
 		return scan
 	}
-	scan.directories = append(scan.directories, PipDirectory{
+	scan.directories = append(scan.directories, CacheDirectory{
 		Path: wheelRoot, RelativePath: "wheels",
 		Device: uint64(rootStat.Dev), Inode: uint64(rootStat.Ino),
 	})
@@ -689,12 +690,12 @@ func (a *PipAdapter) scanWheels(ctx context.Context, wheelRoot string, wheelDevi
 			}
 			if isTransientMarker(name) {
 				scan.active = true
-				scan.blocked = append(scan.blocked, PipBlocked{Path: abs, RelativePath: rel, Reason: "transient package activity marker"})
+				scan.blocked = append(scan.blocked, CacheBlocked{Path: abs, RelativePath: rel, Reason: "transient package activity marker"})
 				recordUnknown(abs, rel, "transient", "transient marker; concurrent activity not disprovable")
 				continue
 			}
 			if info.Mode()&os.ModeSymlink != 0 {
-				scan.blocked = append(scan.blocked, PipBlocked{Path: abs, RelativePath: rel, Reason: "symlink is never followed or removed"})
+				scan.blocked = append(scan.blocked, CacheBlocked{Path: abs, RelativePath: rel, Reason: "symlink is never followed or removed"})
 				recordUnknown(abs, rel, "symlink", "symlink not followed")
 				continue
 			}
@@ -722,7 +723,7 @@ func (a *PipAdapter) scanWheels(ctx context.Context, wheelRoot string, wheelDevi
 					markPartial("dataless wheel directory skipped: " + rel)
 					continue
 				}
-				scan.directories = append(scan.directories, PipDirectory{
+				scan.directories = append(scan.directories, CacheDirectory{
 					Path: abs, RelativePath: rel, Device: uint64(stat.Dev), Inode: uint64(stat.Ino),
 				})
 				if !walk(abs, rel, depth+1, uint64(stat.Dev), uint64(stat.Ino)) {
@@ -731,7 +732,7 @@ func (a *PipAdapter) scanWheels(ctx context.Context, wheelRoot string, wheelDevi
 				continue
 			}
 			if !info.Mode().IsRegular() {
-				scan.blocked = append(scan.blocked, PipBlocked{Path: abs, RelativePath: rel, Reason: "not a regular wheel file"})
+				scan.blocked = append(scan.blocked, CacheBlocked{Path: abs, RelativePath: rel, Reason: "not a regular wheel file"})
 				recordUnknown(abs, rel, "not_regular", "only regular .whl files are removal candidates")
 				continue
 			}
@@ -754,16 +755,16 @@ func (a *PipAdapter) scanWheels(ctx context.Context, wheelRoot string, wheelDevi
 			// Hardlinked wheels are blocked even when pip lists them: alias
 			// ownership cannot be resolved.
 			if uint64(stat.Nlink) > 1 {
-				scan.blocked = append(scan.blocked, PipBlocked{Path: abs, RelativePath: rel, Reason: "multiply-linked file; alias ownership unresolved"})
+				scan.blocked = append(scan.blocked, CacheBlocked{Path: abs, RelativePath: rel, Reason: "multiply-linked file; alias ownership unresolved"})
 				continue
 			}
 			if !IsWheelRelativePath(rel) {
-				scan.blocked = append(scan.blocked, PipBlocked{Path: abs, RelativePath: rel, Reason: "wheel path does not match the pip cache layout"})
+				scan.blocked = append(scan.blocked, CacheBlocked{Path: abs, RelativePath: rel, Reason: "wheel path does not match the pip cache layout"})
 				recordUnknown(abs, rel, "layout", "wheel path outside the verified nested layout")
 				continue
 			}
 			if storage.IsDataless(info) {
-				scan.blocked = append(scan.blocked, PipBlocked{Path: abs, RelativePath: rel, Reason: "dataless placeholder; content not local"})
+				scan.blocked = append(scan.blocked, CacheBlocked{Path: abs, RelativePath: rel, Reason: "dataless placeholder; content not local"})
 				recordUnknown(abs, rel, "dataless", "dataless file not classified as removable")
 				continue
 			}
@@ -772,7 +773,7 @@ func (a *PipAdapter) scanWheels(ctx context.Context, wheelRoot string, wheelDevi
 				markPartial("invalid allocated block count: " + rel)
 				continue
 			}
-			scan.targets = append(scan.targets, PipTarget{
+			scan.targets = append(scan.targets, CacheTarget{
 				Path:            abs,
 				RelativePath:    rel,
 				Device:          uint64(stat.Dev),

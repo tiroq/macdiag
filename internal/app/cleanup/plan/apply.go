@@ -14,6 +14,12 @@ import (
 	"github.com/tiroq/macdiag/internal/app/cleanup/native"
 )
 
+// defaultActivityInterval bounds how long one removal run may proceed between
+// activity probes. Detection of a browser starting mid-run is therefore
+// delayed by at most this interval plus one batch of removals; the probe itself
+// costs one /bin/ps spawn.
+const defaultActivityInterval = 250 * time.Millisecond
+
 var (
 	// ErrConfirmationRequired means the exact plan was not confirmed.
 	ErrConfirmationRequired = errors.New("exact cleanup plan confirmation is required")
@@ -58,6 +64,9 @@ type Report struct {
 	FreeSpaceDelta         *int64  `json:"free_space_delta_bytes,omitempty"`
 
 	Partial bool `json:"partial"`
+	// StopReason names the mid-execution condition that stopped remaining
+	// operations; every remaining target is reported as skipped.
+	StopReason string `json:"stop_reason,omitempty"`
 }
 
 // Options configures one apply. Test seams are explicit; production callers
@@ -83,12 +92,6 @@ func Apply(ctx context.Context, p Plan, opts Options) (Report, error) {
 	now := time.Now
 	if opts.now != nil {
 		now = opts.now
-	}
-	if opts.activity == nil {
-		opts.activity = native.DetectPipActivity
-	}
-	if opts.verifyRoot == nil {
-		opts.verifyRoot = verifyPipRoot
 	}
 	if opts.remove == nil {
 		opts.remove = func(root *os.Root, name string) error { return root.Remove(name) }
@@ -116,6 +119,16 @@ func Apply(ctx context.Context, p Plan, opts Options) (Report, error) {
 	if err := p.ValidateFormat(); err != nil {
 		return reject(err.Error())
 	}
+	pol, ok := policyFor(p.Product)
+	if !ok {
+		return reject("product has no execution policy: " + p.Product)
+	}
+	if opts.activity == nil {
+		opts.activity = pol.activity
+	}
+	if opts.verifyRoot == nil {
+		opts.verifyRoot = pol.verifyRoot
+	}
 	if err := p.ValidateWindow(now()); err != nil {
 		return reject(err.Error())
 	}
@@ -129,12 +142,12 @@ func Apply(ctx context.Context, p Plan, opts Options) (Report, error) {
 	if active, err := opts.activity(ctx); err != nil {
 		return reject("concurrent package activity cannot be disproven: " + err.Error())
 	} else if active {
-		return reject("concurrent pip activity detected")
+		return reject("concurrent " + p.Product + " activity detected")
 	}
 	if ok, err := opts.verifyRoot(ctx, p.CacheCanonicalRoot); err != nil {
 		return reject("cache root verification failed: " + err.Error())
 	} else if !ok {
-		return reject("cache root is no longer a configured pip cache root")
+		return reject("cache root is no longer a verified " + p.Product + " cache root")
 	}
 
 	canonical, err := native.VerifiedDirectoryRoot(p.CacheCanonicalRoot)
@@ -183,19 +196,19 @@ func Apply(ctx context.Context, p Plan, opts Options) (Report, error) {
 	}
 	checked := make(map[string]struct{})
 	for _, target := range p.Targets {
-		for _, ancestor := range native.WheelAncestors(target.RelativePath) {
+		for _, ancestor := range pol.ancestors(target.RelativePath) {
 			if _, done := checked[ancestor]; done {
 				continue
 			}
 			checked[ancestor] = struct{}{}
-			if err := verifyDirectory(root, ancestor, directories); err != nil {
+			if err := verifyDirectory(root, ancestor, directories, pol); err != nil {
 				return reject(fmt.Sprintf("%s: %v", ancestor, err))
 			}
 			if err := scanMarkers(root, ancestor); err != nil {
 				return reject(err.Error())
 			}
 		}
-		if err := verifyTarget(root, target, directories); err != nil {
+		if err := verifyTarget(root, target, directories, pol); err != nil {
 			return reject(fmt.Sprintf("%s: %v", target.RelativePath, err))
 		}
 	}
@@ -204,59 +217,91 @@ func Apply(ctx context.Context, p Plan, opts Options) (Report, error) {
 	if active, err := opts.activity(ctx); err != nil {
 		return reject("concurrent package activity cannot be disproven: " + err.Error())
 	} else if active {
-		return reject("concurrent pip activity detected before removal")
+		return reject("concurrent " + p.Product + " activity detected before removal")
 	}
 
-	for _, target := range p.Targets {
-		operation := Operation{RelativePath: target.RelativePath, Allocated: target.Allocated}
-		if err := ctx.Err(); err != nil {
-			operation.Status = "skipped"
-			operation.Reason = "cancelled"
-			report.Skipped++
-			report.Operations = append(report.Operations, operation)
-			continue
+	// Removal runs in bounded batches. Ancestor identity and marker scans are
+	// done once per batch and directory, so a 100k-entry cache leaf costs one
+	// directory pass per batch instead of one per target, and activity is
+	// re-probed at a bounded interval so a browser starting mid-run stops the
+	// remaining operations. Chrome is never signalled, quit or killed.
+	batchSize := pol.batchSize
+	if batchSize < 1 {
+		batchSize = 1
+	}
+	lastProbe := now()
+	stopReason := ""
+	processed := 0
+	for start := 0; start < len(p.Targets) && stopReason == ""; start += batchSize {
+		end := start + batchSize
+		if end > len(p.Targets) {
+			end = len(p.Targets)
 		}
-		// Recheck every ancestor and marker immediately before each unlink so a
-		// marker or replaced directory appearing after preflight blocks the
-		// remaining target.
-		blockedReason := ""
-		for _, ancestor := range native.WheelAncestors(target.RelativePath) {
-			if err := verifyDirectory(root, ancestor, directories); err != nil {
-				blockedReason = "ancestor changed after preflight: " + err.Error()
+		batch := p.Targets[start:end]
+
+		if now().Sub(lastProbe) >= defaultActivityInterval {
+			lastProbe = now()
+			active, err := opts.activity(ctx)
+			switch {
+			case err != nil:
+				// Fail closed: an unprovable inactivity state stops execution.
+				stopReason = "activity cannot be disproven during removal: " + err.Error()
+			case active:
+				stopReason = "concurrent " + p.Product + " activity detected during removal"
+			}
+			if stopReason != "" {
 				break
 			}
-			if err := scanMarkers(root, ancestor); err != nil {
-				blockedReason = err.Error()
-				break
+		}
+
+		failures := verifyBatch(root, batch, directories, pol)
+		for _, target := range batch {
+			operation := Operation{RelativePath: target.RelativePath, Allocated: target.Allocated}
+			if err := ctx.Err(); err != nil {
+				operation.Status = "skipped"
+				operation.Reason = "cancelled"
+				report.Skipped++
+				report.Operations = append(report.Operations, operation)
+				continue
 			}
+			if blockedReason := ancestorFailure(failures, target.RelativePath, pol); blockedReason != "" {
+				operation.Status = "skipped"
+				operation.Reason = blockedReason
+				report.Skipped++
+				report.Operations = append(report.Operations, operation)
+				continue
+			}
+			if err := verifyTarget(root, target, directories, pol); err != nil {
+				operation.Status = "skipped"
+				operation.Reason = "identity changed after preflight: " + err.Error()
+				report.Skipped++
+				report.Operations = append(report.Operations, operation)
+				continue
+			}
+			if err := opts.remove(root, target.RelativePath); err != nil {
+				operation.Status = "failed"
+				operation.Reason = err.Error()
+				report.Failed++
+				report.Operations = append(report.Operations, operation)
+				continue
+			}
+			operation.Status = "executed"
+			if target.Allocated <= ^uint64(0)-report.ObservedAllocatedBytes {
+				report.ObservedAllocatedBytes += target.Allocated
+			}
+			report.Executed++
+			report.Operations = append(report.Operations, operation)
 		}
-		if blockedReason != "" {
-			operation.Status = "skipped"
-			operation.Reason = blockedReason
+		processed = end
+	}
+	if stopReason != "" {
+		report.StopReason = stopReason
+		for _, target := range p.Targets[processed:] {
+			report.Operations = append(report.Operations, Operation{
+				RelativePath: target.RelativePath, Status: "skipped", Reason: stopReason, Allocated: target.Allocated,
+			})
 			report.Skipped++
-			report.Operations = append(report.Operations, operation)
-			continue
 		}
-		if err := verifyTarget(root, target, directories); err != nil {
-			operation.Status = "skipped"
-			operation.Reason = "identity changed after preflight: " + err.Error()
-			report.Skipped++
-			report.Operations = append(report.Operations, operation)
-			continue
-		}
-		if err := opts.remove(root, target.RelativePath); err != nil {
-			operation.Status = "failed"
-			operation.Reason = err.Error()
-			report.Failed++
-			report.Operations = append(report.Operations, operation)
-			continue
-		}
-		operation.Status = "executed"
-		if target.Allocated <= ^uint64(0)-report.ObservedAllocatedBytes {
-			report.ObservedAllocatedBytes += target.Allocated
-		}
-		report.Executed++
-		report.Operations = append(report.Operations, operation)
 	}
 
 	if free, err := FreeBytes(canonical); err == nil {
@@ -288,6 +333,21 @@ func Apply(ctx context.Context, p Plan, opts Options) (Report, error) {
 		return report, ErrPartialExecution
 	}
 	return report, nil
+}
+
+// ExecutionTimeout bounds one apply from its target count. Removal is linear
+// in the number of targets (see the scale test), so the budget is derived from
+// measured per-target cost with headroom instead of a flat value that would cut
+// a legitimate 100k-entry Chrome plan short.
+func ExecutionTimeout(targets int) time.Duration {
+	if targets < 0 {
+		targets = 0
+	}
+	limit := time.Minute + time.Duration(targets)*time.Millisecond
+	if limit > 10*time.Minute {
+		return 10 * time.Minute
+	}
+	return limit
 }
 
 func confirmExact(p Plan, opts Options) (bool, error) {
@@ -328,9 +388,9 @@ func isTerminalReader(in io.Reader) bool {
 
 // verifyDirectory revalidates one planned ancestor inside the pinned cache
 // root: a real directory, never a symlink, with unchanged device and inode.
-func verifyDirectory(root *os.Root, relative string, directories map[string]Directory) error {
-	if !native.IsWheelDirectoryPath(relative) {
-		return fmt.Errorf("not a wheel-cache directory path")
+func verifyDirectory(root *os.Root, relative string, directories map[string]Directory, pol productPolicy) error {
+	if !pol.validDir(relative) {
+		return fmt.Errorf("not a verified cache directory path")
 	}
 	want, ok := directories[relative]
 	if !ok {
@@ -356,11 +416,11 @@ func verifyDirectory(root *os.Root, relative string, directories map[string]Dire
 	return nil
 }
 
-func verifyTarget(root *os.Root, target Target, directories map[string]Directory) error {
-	if !validTargetPath(target.RelativePath) {
-		return fmt.Errorf("not a wheel-cache relative path")
+func verifyTarget(root *os.Root, target Target, directories map[string]Directory, pol productPolicy) error {
+	if !pol.validTarget(target.RelativePath) {
+		return fmt.Errorf("not a verified cache entry path")
 	}
-	ancestors := native.WheelAncestors(target.RelativePath)
+	ancestors := pol.ancestors(target.RelativePath)
 	parentRel := ancestors[len(ancestors)-1]
 	want, ok := directories[parentRel]
 	if !ok {
@@ -438,6 +498,46 @@ func scanMarkers(root *os.Root, parentRel string) error {
 	return nil
 }
 
+// verifyBatch revalidates the ancestor chain of one batch: every unique
+// directory is checked once for identity and transient markers, so the cost is
+// proportional to the cache layout, not to the number of targets. The returned
+// map names, per directory, the reason its targets must be skipped.
+func verifyBatch(root *os.Root, batch []Target, directories map[string]Directory, pol productPolicy) map[string]string {
+	failures := make(map[string]string)
+	checked := make(map[string]struct{}, len(batch)*2)
+	for _, target := range batch {
+		for _, ancestor := range pol.ancestors(target.RelativePath) {
+			if _, done := checked[ancestor]; done {
+				continue
+			}
+			checked[ancestor] = struct{}{}
+			if err := verifyDirectory(root, ancestor, directories, pol); err != nil {
+				failures[ancestor] = "ancestor changed after preflight: " + err.Error()
+				continue
+			}
+			if err := scanMarkers(root, ancestor); err != nil {
+				failures[ancestor] = err.Error()
+			}
+		}
+	}
+	return failures
+}
+
+// ancestorFailure reports the first blocked ancestor of a target, so a marker
+// or replaced directory appearing after preflight skips the remaining targets
+// in that chain.
+func ancestorFailure(failures map[string]string, relative string, pol productPolicy) string {
+	if len(failures) == 0 {
+		return ""
+	}
+	for _, ancestor := range pol.ancestors(relative) {
+		if reason, bad := failures[ancestor]; bad {
+			return reason
+		}
+	}
+	return ""
+}
+
 func verifyPipRoot(ctx context.Context, canonical string) (bool, error) {
 	roots, err := native.VerifiedPipCacheRoots(ctx)
 	if err != nil {
@@ -449,6 +549,14 @@ func verifyPipRoot(ctx context.Context, canonical string) (bool, error) {
 		}
 	}
 	return false, nil
+}
+
+func verifyChromeRoot(ctx context.Context, canonical string) (bool, error) {
+	root, err := native.VerifiedChromeCacheRoot(ctx)
+	if err != nil {
+		return false, err
+	}
+	return root == canonical, nil
 }
 
 func maxInt64(value int64) int64 {
