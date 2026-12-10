@@ -32,16 +32,16 @@ func newApplyFixture(t *testing.T) *applyFixture {
 	cache := filepath.Join(root, "pip-cache")
 	f := &applyFixture{root: root, cache: cache, store: Store{Dir: filepath.Join(root, "plans")}}
 	for _, dir := range []string{
-		filepath.Join(cache, "wheels", "aaaaaaaa"),
-		filepath.Join(cache, "wheels", "bbbbbbbb"),
+		filepath.Join(cache, "wheels", filepath.FromSlash(testChain)),
+		filepath.Join(cache, "wheels", filepath.FromSlash(testChainTwo)),
 		filepath.Join(cache, "http-v2", "aa"),
 	} {
 		if err := os.MkdirAll(dir, 0o755); err != nil {
 			t.Fatal(err)
 		}
 	}
-	f.one = filepath.Join(cache, "wheels", "aaaaaaaa", "one-1.0-py3-none-any.whl")
-	f.two = filepath.Join(cache, "wheels", "bbbbbbbb", "two-1.0-py3-none-any.whl")
+	f.one = filepath.Join(cache, "wheels", filepath.FromSlash(testChain), "one-1.0-py3-none-any.whl")
+	f.two = filepath.Join(cache, "wheels", filepath.FromSlash(testChainTwo), "two-1.0-py3-none-any.whl")
 	for _, path := range []string{f.one, f.two} {
 		if err := os.WriteFile(path, make([]byte, 8192), 0o644); err != nil {
 			t.Fatal(err)
@@ -81,10 +81,30 @@ func reportFor(t *testing.T, cache string, paths ...string) native.PipReport {
 		CacheDevice:        uint64(stat.Dev),
 		CacheInode:         uint64(stat.Ino),
 	}
+	directories := make(map[string]struct{})
 	for _, path := range paths {
 		relative, err := filepath.Rel(cache, path)
 		if err != nil {
 			t.Fatal(err)
+		}
+		relative = filepath.ToSlash(relative)
+		for _, ancestor := range native.WheelAncestors(relative) {
+			if _, done := directories[ancestor]; done {
+				continue
+			}
+			directories[ancestor] = struct{}{}
+			dirInfo, err := os.Lstat(filepath.Join(cache, filepath.FromSlash(ancestor)))
+			if err != nil {
+				t.Fatal(err)
+			}
+			dirStat, ok := dirInfo.Sys().(*syscall.Stat_t)
+			if !ok {
+				t.Fatal("directory metadata unavailable")
+			}
+			report.Directories = append(report.Directories, native.PipDirectory{
+				Path: filepath.Join(cache, filepath.FromSlash(ancestor)), RelativePath: ancestor,
+				Device: uint64(dirStat.Dev), Inode: uint64(dirStat.Ino),
+			})
 		}
 		fileInfo, err := os.Lstat(path)
 		if err != nil {
@@ -104,7 +124,7 @@ func reportFor(t *testing.T, cache string, paths ...string) native.PipReport {
 		}
 		report.Targets = append(report.Targets, native.PipTarget{
 			Path:            path,
-			RelativePath:    filepath.ToSlash(relative),
+			RelativePath:    relative,
 			FileType:        "regular",
 			Device:          uint64(fileStat.Dev),
 			Inode:           uint64(fileStat.Ino),
@@ -133,8 +153,12 @@ func (f *applyFixture) options() Options {
 
 func TestApplyRemovesOnlyPlannedWheelFiles(t *testing.T) {
 	f := newApplyFixture(t)
-	unplanned := filepath.Join(f.cache, "wheels", "aaaaaaaa", "keep-9.0-py3-none-any.whl")
+	unplanned := filepath.Join(filepath.Dir(f.one), "keep-9.0-py3-none-any.whl")
 	if err := os.WriteFile(unplanned, make([]byte, 1024), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	origin := filepath.Join(filepath.Dir(f.one), "origin.json")
+	if err := os.WriteFile(origin, []byte("{}"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	httpFile := filepath.Join(f.cache, "http-v2", "aa", "body")
@@ -158,12 +182,15 @@ func TestApplyRemovesOnlyPlannedWheelFiles(t *testing.T) {
 			t.Fatalf("planned target still present: %s", path)
 		}
 	}
-	for _, path := range []string{unplanned, httpFile, config} {
+	for _, path := range []string{unplanned, origin, httpFile, config} {
 		if _, err := os.Stat(path); err != nil {
 			t.Fatalf("unplanned file removed: %s: %v", path, err)
 		}
 	}
-	for _, dir := range []string{filepath.Dir(f.one), filepath.Dir(f.two)} {
+	for _, dir := range []string{
+		filepath.Dir(f.one), filepath.Dir(f.two),
+		filepath.Join(f.cache, "wheels", "ac"), filepath.Join(f.cache, "wheels"),
+	} {
 		if _, err := os.Stat(dir); err != nil {
 			t.Fatalf("directory removed: %s", dir)
 		}
@@ -197,6 +224,29 @@ func TestApplyRejectsTamperedPlan(t *testing.T) {
 	for _, path := range []string{f.one, f.two} {
 		if _, err := os.Stat(path); err != nil {
 			t.Fatalf("tampered plan removed %s", path)
+		}
+	}
+}
+
+func TestApplyRejectsEmptyPlan(t *testing.T) {
+	f := newApplyFixture(t)
+	empty := f.plan
+	empty.Targets = nil
+	empty.Directories = nil
+	empty.EstimatedReclaimMax = 0
+	digest, err := empty.computeDigest()
+	if err != nil {
+		t.Fatal(err)
+	}
+	empty.Digest = digest
+	empty.PlanID = planIDFor(digest)
+	report, err := Apply(context.Background(), empty, f.options())
+	if !errors.Is(err, ErrSafetyRejected) || report.Status != "rejected" {
+		t.Fatalf("empty plan must be rejected, got %v %+v", err, report)
+	}
+	for _, path := range []string{f.one, f.two} {
+		if _, err := os.Stat(path); err != nil {
+			t.Fatalf("empty plan removed %s", path)
 		}
 	}
 }
@@ -277,12 +327,27 @@ func TestApplyRejectsUnverifiedRoot(t *testing.T) {
 
 func TestApplyRejectsTransientMarker(t *testing.T) {
 	f := newApplyFixture(t)
-	marker := filepath.Join(f.cache, "wheels", "aaaaaaaa", "one.whl.lock")
+	marker := filepath.Join(filepath.Dir(f.one), "one.whl.lock")
 	if err := os.WriteFile(marker, nil, 0o644); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := Apply(context.Background(), f.plan, f.options()); !errors.Is(err, ErrSafetyRejected) {
 		t.Fatalf("transient marker should reject")
+	}
+	if _, err := os.Stat(f.one); err != nil {
+		t.Fatalf("marker rejection removed files")
+	}
+}
+
+func TestApplyRejectsNestedTransientMarker(t *testing.T) {
+	f := newApplyFixture(t)
+	// A marker on an intermediate hash directory blocks the whole chain.
+	marker := filepath.Join(f.cache, "wheels", "ac", "d0", "hash.lock")
+	if err := os.WriteFile(marker, nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Apply(context.Background(), f.plan, f.options()); !errors.Is(err, ErrSafetyRejected) {
+		t.Fatalf("nested transient marker should reject")
 	}
 	if _, err := os.Stat(f.one); err != nil {
 		t.Fatalf("marker rejection removed files")
@@ -312,7 +377,7 @@ func TestApplyRejectsSymlinkAndHardlinkTargets(t *testing.T) {
 
 	t.Run("hardlink", func(t *testing.T) {
 		f := newApplyFixture(t)
-		alias := filepath.Join(f.cache, "wheels", "aaaaaaaa", "alias.whl")
+		alias := filepath.Join(filepath.Dir(f.one), "alias.whl")
 		if err := os.Link(f.one, alias); err != nil {
 			t.Fatal(err)
 		}
@@ -323,6 +388,50 @@ func TestApplyRejectsSymlinkAndHardlinkTargets(t *testing.T) {
 			t.Fatalf("hardlink rejection removed files")
 		}
 	})
+}
+
+func TestApplyRejectsReplacedAncestor(t *testing.T) {
+	f := newApplyFixture(t)
+	leaf := filepath.Dir(f.one)
+	old := leaf + "-old"
+	if err := os.Rename(leaf, old); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(leaf, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// A fresh directory with the same name and a symlink to the old wheel:
+	// the planned ancestor identity no longer holds.
+	if err := os.Symlink(filepath.Join(old, filepath.Base(f.one)), f.one); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Apply(context.Background(), f.plan, f.options()); !errors.Is(err, ErrSafetyRejected) {
+		t.Fatalf("replaced ancestor should reject")
+	}
+	if _, err := os.Stat(filepath.Join(old, filepath.Base(f.one))); err != nil {
+		t.Fatalf("ancestor replacement test lost files")
+	}
+	if _, err := os.Stat(f.two); err != nil {
+		t.Fatalf("rejection removed unrelated target")
+	}
+}
+
+func TestApplyRejectsSymlinkedAncestor(t *testing.T) {
+	f := newApplyFixture(t)
+	leaf := filepath.Dir(f.one)
+	moved := leaf + "-moved"
+	if err := os.Rename(leaf, moved); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(moved, leaf); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Apply(context.Background(), f.plan, f.options()); !errors.Is(err, ErrSafetyRejected) {
+		t.Fatalf("symlinked ancestor should reject")
+	}
+	if _, err := os.Stat(filepath.Join(moved, filepath.Base(f.one))); err != nil {
+		t.Fatalf("symlinked ancestor test lost files")
+	}
 }
 
 func TestApplyRejectsReplacedCacheRoot(t *testing.T) {
@@ -337,7 +446,7 @@ func TestApplyRejectsReplacedCacheRoot(t *testing.T) {
 	if _, err := Apply(context.Background(), f.plan, f.options()); !errors.Is(err, ErrSafetyRejected) {
 		t.Fatalf("replaced root should reject")
 	}
-	if _, err := os.Stat(filepath.Join(old, "wheels", "aaaaaaaa", "one-1.0-py3-none-any.whl")); err != nil {
+	if _, err := os.Stat(filepath.Join(old, "wheels", filepath.FromSlash(testChain), "one-1.0-py3-none-any.whl")); err != nil {
 		t.Fatalf("root replacement test lost files")
 	}
 }
@@ -375,7 +484,7 @@ func TestApplyMarkerAppearingMidExecutionSkipsRemainingTargets(t *testing.T) {
 		if err := root.Remove(name); err != nil {
 			return err
 		}
-		marker := filepath.Join(f.cache, "wheels", "bbbbbbbb", "late.lock")
+		marker := filepath.Join(filepath.Dir(f.two), "late.lock")
 		return os.WriteFile(marker, nil, 0o644)
 	}
 	report, err := Apply(context.Background(), f.plan, opts)

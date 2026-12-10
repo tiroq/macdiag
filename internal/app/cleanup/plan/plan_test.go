@@ -2,6 +2,7 @@ package plan
 
 import (
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -11,14 +12,35 @@ import (
 	"github.com/tiroq/macdiag/internal/app/cleanup/native"
 )
 
-func testTarget(relative string, allocated uint64) native.PipTarget {
+const (
+	testChain    = "ac/d0/79/8e2e802794c20395ea425384cf18cdc04667bb1d5e018c8e58"
+	testChainTwo = "11/22/33/445566778899aabbccddeeff00112233445566778899aabbccee"
+)
+
+// dirInode is a stable stand-in for a directory inode.
+func dirInode(relative string) uint64 {
+	const offset, prime = 14695981039346656037, 1099511628211
+	value := uint64(offset)
+	for _, b := range []byte(relative) {
+		value ^= uint64(b)
+		value *= prime
+	}
+	if value == 0 {
+		return 1
+	}
+	return value
+}
+
+func testArtifact(relative string, allocated uint64) native.PipTarget {
+	parts := strings.Split(relative, "/")
+	parent := strings.Join(parts[:len(parts)-1], "/")
 	return native.PipTarget{
 		RelativePath:    relative,
 		FileType:        "regular",
 		Device:          1,
-		Inode:           2,
+		Inode:           dirInode("file:" + relative),
 		ParentDevice:    1,
-		ParentInode:     3,
+		ParentInode:     dirInode(parent),
 		LinkCount:       1,
 		Size:            allocated,
 		Allocated:       allocated,
@@ -27,7 +49,15 @@ func testTarget(relative string, allocated uint64) native.PipTarget {
 }
 
 func testReport(cache string, targets ...native.PipTarget) native.PipReport {
-	return native.PipReport{
+	directories := make(map[string]native.PipDirectory)
+	for _, target := range targets {
+		for _, ancestor := range native.WheelAncestors(target.RelativePath) {
+			directories[ancestor] = native.PipDirectory{
+				RelativePath: ancestor, Device: 1, Inode: dirInode(ancestor),
+			}
+		}
+	}
+	report := native.PipReport{
 		SchemaVersion:      native.SchemaVersion,
 		AdapterID:          native.PipAdapterID,
 		AdapterVersion:     native.PipAdapterVersion,
@@ -35,18 +65,23 @@ func testReport(cache string, targets ...native.PipTarget) native.PipReport {
 		State:              native.StateDetected,
 		CacheRoot:          cache,
 		CacheCanonicalRoot: cache,
+		CacheDevice:        1,
 		Targets:            targets,
 	}
+	for _, dir := range directories {
+		report.Directories = append(report.Directories, dir)
+	}
+	return report
 }
 
 func TestBuildCreatesBoundedImmutablePlan(t *testing.T) {
 	now := time.Unix(1700000000, 0).UTC()
 	cache := filepath.Join(string(filepath.Separator), "tmp", "pip-cache")
 	report := testReport(cache,
-		testTarget("wheels/abcdef01/one-1.0-py3-none-any.whl", 4096),
-		testTarget("wheels/abcdef01/two-1.0-py3-none-any.whl", 2048),
+		testArtifact("wheels/"+testChain+"/one-1.0-py3-none-any.whl", 4096),
+		testArtifact("wheels/"+testChain+"/two-1.0-py3-none-any.whl", 2048),
 	)
-	report.Blocked = []native.PipBlocked{{RelativePath: "wheels/abcdef01/a.lock", Reason: "transient"}}
+	report.Blocked = []native.PipBlocked{{RelativePath: "wheels/" + testChain + "/a.lock", Reason: "transient"}}
 
 	p, err := Build(now, report, time.Hour)
 	if err != nil {
@@ -55,11 +90,17 @@ func TestBuildCreatesBoundedImmutablePlan(t *testing.T) {
 	if p.SchemaVersion != SchemaVersion || p.PolicyVersion != PolicyVersion {
 		t.Fatalf("versions: %+v", p)
 	}
+	if SchemaVersion != 2 || PolicyVersion != "2" {
+		t.Fatalf("unsupported plan versions: schema %d policy %q", SchemaVersion, PolicyVersion)
+	}
 	if p.EstimatedReclaimMin != 0 || p.EstimatedReclaimMax != 6144 {
 		t.Fatalf("reclaim = %d..%d", p.EstimatedReclaimMin, p.EstimatedReclaimMax)
 	}
 	if len(p.Blocked) != 1 || len(p.Preconditions) == 0 {
 		t.Fatalf("blocked/preconditions missing: %+v", p)
+	}
+	if len(p.Directories) != 5 {
+		t.Fatalf("directories = %d, want the five ancestors: %+v", len(p.Directories), p.Directories)
 	}
 	if err := p.ValidateFormat(); err != nil {
 		t.Fatalf("validate: %v", err)
@@ -72,42 +113,76 @@ func TestBuildCreatesBoundedImmutablePlan(t *testing.T) {
 	}
 }
 
+func TestBuildRejectsEmptyInventory(t *testing.T) {
+	report := testReport("/tmp/pip-cache")
+	_, err := Build(time.Now(), report, time.Hour)
+	if !errors.Is(err, ErrNoEligibleTargets) {
+		t.Fatalf("empty inventory must be an explicit no-op, got %v", err)
+	}
+}
+
 func TestBuildRejectsUnsafeReports(t *testing.T) {
 	cache := filepath.Join(string(filepath.Separator), "tmp", "pip-cache")
+	valid := "wheels/" + testChain + "/one-1.0-py3-none-any.whl"
 	tests := []struct {
 		name   string
 		mutate func(*native.PipReport)
 	}{
 		{name: "wrong product", mutate: func(r *native.PipReport) { r.Product = "homebrew" }},
 		{name: "missing product", mutate: func(r *native.PipReport) { r.State = native.StateMissing }},
+		{name: "partial inventory", mutate: func(r *native.PipReport) {
+			r.State = native.StatePartial
+			r.Blockers = []string{"entry budget exceeded"}
+		}},
 		{name: "active transactions", mutate: func(r *native.PipReport) { r.ActiveTransactions = true }},
 		{name: "blockers", mutate: func(r *native.PipReport) { r.Blockers = []string{"cache unreadable"} }},
 		{name: "outside wheel shape", mutate: func(r *native.PipReport) {
-			r.Targets = []native.PipTarget{testTarget("http-v2/aa/body", 1)}
+			r.Targets = []native.PipTarget{testArtifact("http-v2/aa/body", 1)}
 		}},
 		{name: "parent traversal", mutate: func(r *native.PipReport) {
-			r.Targets = []native.PipTarget{testTarget("wheels/../x.whl", 1)}
+			r.Targets = []native.PipTarget{testArtifact("wheels/ac/d0/../x.whl", 1)}
 		}},
 		{name: "dot hash dir", mutate: func(r *native.PipReport) {
-			r.Targets = []native.PipTarget{testTarget("wheels/./x.whl", 1)}
+			r.Targets = []native.PipTarget{testArtifact("wheels/./x.whl", 1)}
+		}},
+		{name: "non-hex hash dir", mutate: func(r *native.PipReport) {
+			r.Targets = []native.PipTarget{testArtifact("wheels/AC/d0/79/8e2e/one.whl", 1)}
 		}},
 		{name: "dotdot filename", mutate: func(r *native.PipReport) {
-			r.Targets = []native.PipTarget{testTarget("wheels/abcdef01/..", 1)}
+			r.Targets = []native.PipTarget{testArtifact("wheels/ac/d0/79/8e2e/..", 1)}
+		}},
+		{name: "too deep", mutate: func(r *native.PipReport) {
+			r.Targets = []native.PipTarget{testArtifact("wheels/ac/d0/79/8e2e/aa/one.whl", 1)}
 		}},
 		{name: "hardlink target", mutate: func(r *native.PipReport) {
-			target := testTarget("wheels/abcdef01/one.whl", 1)
+			target := testArtifact(valid, 1)
 			target.LinkCount = 2
 			r.Targets = []native.PipTarget{target}
 		}},
 		{name: "duplicate", mutate: func(r *native.PipReport) {
-			target := testTarget("wheels/abcdef01/one.whl", 1)
+			target := testArtifact(valid, 1)
 			r.Targets = []native.PipTarget{target, target}
 		}},
 		{name: "different canonical root", mutate: func(r *native.PipReport) { r.CacheCanonicalRoot = "/tmp/other-cache" }},
+		{name: "missing directory evidence", mutate: func(r *native.PipReport) {
+			r.Directories = r.Directories[1:]
+		}},
+		{name: "parent identity mismatch", mutate: func(r *native.PipReport) {
+			r.Targets[0].ParentInode++
+		}},
+		{name: "directory on another device", mutate: func(r *native.PipReport) {
+			r.Directories[0].Device = 2
+		}},
+		{name: "unverified directory shape", mutate: func(r *native.PipReport) {
+			r.Directories[0].RelativePath = "wheels/../ac"
+		}},
+		{name: "target off cache device", mutate: func(r *native.PipReport) {
+			r.Targets[0].Device = 7
+		}},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			report := testReport(cache, testTarget("wheels/abcdef01/one.whl", 1))
+			report := testReport(cache, testArtifact(valid, 1))
 			tc.mutate(&report)
 			if _, err := Build(time.Now(), report, time.Hour); err == nil {
 				t.Fatalf("expected rejection")
@@ -119,11 +194,7 @@ func TestBuildRejectsUnsafeReports(t *testing.T) {
 func TestPlanLimit(t *testing.T) {
 	targets := make([]native.PipTarget, MaxTargets+1)
 	for index := range targets {
-		targets[index] = testTarget("wheels/abcdef01/"+string(rune('a'+index%26))+".whl", 1)
-	}
-	// Duplicates would be rejected first, so make names unique.
-	for index := range targets {
-		targets[index].RelativePath = "wheels/abcdef01/" + time.Unix(int64(index), 0).Format("150405.000000000") + ".whl"
+		targets[index] = testArtifact(fmt.Sprintf("wheels/ab/cd/ef/%02x/%06x.whl", index%256, index), 1)
 	}
 	report := testReport("/tmp/pip-cache", targets...)
 	if _, err := Build(time.Now(), report, time.Hour); !errors.Is(err, ErrPlanLimit) {
@@ -132,7 +203,7 @@ func TestPlanLimit(t *testing.T) {
 }
 
 func TestValidateFormatDetectsTampering(t *testing.T) {
-	p, err := Build(time.Now(), testReport("/tmp/pip-cache", testTarget("wheels/abcdef01/one.whl", 4096)), time.Hour)
+	p, err := Build(time.Now(), testReport("/tmp/pip-cache", testArtifact("wheels/"+testChain+"/one-1.0-py3-none-any.whl", 4096)), time.Hour)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -154,8 +225,8 @@ func TestValidateFormatDetectsTampering(t *testing.T) {
 		t.Fatalf("expected plan id tamper rejection")
 	}
 
-	// A forged plan can recompute its own digest, so path shape is a separate
-	// guard from integrity.
+	// A forged plan can recompute its own digest, so path shape and directory
+	// consistency are separate guards from integrity.
 	forged := p
 	forged.Targets = append([]Target{}, p.Targets...)
 	forged.Targets[0].RelativePath = "wheels/../outside.whl"
@@ -168,11 +239,68 @@ func TestValidateFormatDetectsTampering(t *testing.T) {
 	if err := forged.ValidateFormat(); err == nil {
 		t.Fatalf("expected traversal path rejection even with a recomputed digest")
 	}
+
+	// The immediate parent identity must agree with the target's recorded
+	// parent identity even when the digest is recomputed.
+	parentRel := p.Targets[0].RelativePath[:strings.LastIndex(p.Targets[0].RelativePath, "/")]
+	parentIndex := -1
+	for index, dir := range p.Directories {
+		if dir.RelativePath == parentRel {
+			parentIndex = index
+		}
+	}
+	if parentIndex < 0 {
+		t.Fatalf("parent directory not recorded: %s", parentRel)
+	}
+	replaced := p
+	replaced.Directories = append([]Directory{}, p.Directories...)
+	replaced.Directories[parentIndex].Inode++
+	digest, err = replaced.computeDigest()
+	if err != nil {
+		t.Fatal(err)
+	}
+	replaced.Digest = digest
+	replaced.PlanID = planIDFor(digest)
+	if err := replaced.ValidateFormat(); err == nil {
+		t.Fatalf("expected parent identity rejection even with a recomputed digest")
+	}
+
+	// Unrecomputed ancestor tampering is caught by the integrity digest.
+	unhashed := p
+	unhashed.Directories = append([]Directory{}, p.Directories...)
+	unhashed.Directories[0].Inode++
+	if err := unhashed.ValidateFormat(); err == nil {
+		t.Fatalf("expected ancestor tamper rejection")
+	}
+
+	dropped := p
+	dropped.Directories = append([]Directory{}, p.Directories[1:]...)
+	digest, err = dropped.computeDigest()
+	if err != nil {
+		t.Fatal(err)
+	}
+	dropped.Digest = digest
+	dropped.PlanID = planIDFor(digest)
+	if err := dropped.ValidateFormat(); err == nil {
+		t.Fatalf("expected missing ancestor rejection even with a recomputed digest")
+	}
+
+	extra := p
+	extra.Directories = append(append([]Directory{}, p.Directories...), Directory{RelativePath: "wheels/ff", Device: 1, Inode: 9})
+	digest, err = extra.computeDigest()
+	if err != nil {
+		t.Fatal(err)
+	}
+	extra.Digest = digest
+	extra.PlanID = planIDFor(digest)
+	if err := extra.ValidateFormat(); err == nil {
+		t.Fatalf("expected unreferenced ancestor rejection even with a recomputed digest")
+	}
 }
 
 func TestValidateWindow(t *testing.T) {
 	now := time.Unix(1700000000, 0).UTC()
-	p, err := Build(now, testReport("/tmp/pip-cache", testTarget("wheels/abcdef01/one.whl", 1)), time.Minute)
+	p, err := Build(now, testReport("/tmp/pip-cache", testArtifact("wheels/"+testChain+"/one-1.0-py3-none-any.whl", 1)), time.Minute)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -186,7 +314,7 @@ func TestValidateWindow(t *testing.T) {
 
 func TestStoreRoundTripAndTamper(t *testing.T) {
 	now := time.Unix(1700000000, 0).UTC()
-	p, err := Build(now, testReport("/tmp/pip-cache", testTarget("wheels/abcdef01/one.whl", 1)), time.Hour)
+	p, err := Build(now, testReport("/tmp/pip-cache", testArtifact("wheels/"+testChain+"/one-1.0-py3-none-any.whl", 1)), time.Hour)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -239,6 +367,23 @@ func TestStoreRoundTripAndTamper(t *testing.T) {
 	}
 }
 
+func TestStoreRejectsIncompatibleSchema(t *testing.T) {
+	p, err := Build(time.Now(), testReport("/tmp/pip-cache", testArtifact("wheels/"+testChain+"/one-1.0-py3-none-any.whl", 1)), time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	legacy := p
+	legacy.SchemaVersion = 1
+	legacy.PolicyVersion = "1"
+	if err := legacy.ValidateFormat(); err == nil {
+		t.Fatalf("legacy schema/policy plan must be invalidated")
+	}
+	legacy.SchemaVersion = SchemaVersion
+	if err := legacy.ValidateFormat(); err == nil {
+		t.Fatalf("legacy policy plan must be invalidated")
+	}
+}
+
 func TestStoreSaveRejectsSymlinkDirectoryWithoutChmod(t *testing.T) {
 	root := t.TempDir()
 	shared := filepath.Join(root, "shared")
@@ -249,7 +394,7 @@ func TestStoreSaveRejectsSymlinkDirectoryWithoutChmod(t *testing.T) {
 	if err := os.Symlink(shared, link); err != nil {
 		t.Fatal(err)
 	}
-	p, err := Build(time.Now(), testReport("/tmp/pip-cache", testTarget("wheels/abcdef01/one.whl", 1)), time.Hour)
+	p, err := Build(time.Now(), testReport("/tmp/pip-cache", testArtifact("wheels/"+testChain+"/one-1.0-py3-none-any.whl", 1)), time.Hour)
 	if err != nil {
 		t.Fatal(err)
 	}

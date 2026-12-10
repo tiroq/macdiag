@@ -114,6 +114,9 @@ var runNativeProposals = func(cmd *cobra.Command, product string, jsonOutput boo
 		}
 		fmt.Fprintf(out, "Targets: %d; blocked: %d; conditional upper reclaim: %d bytes; deletion performed: false\n",
 			len(report.Targets), len(report.Blocked), planned)
+		if report.State == native.StateDetected && len(report.Targets) == 0 {
+			fmt.Fprintln(out, "Status: no_eligible_targets (verified wheel inventory is empty)")
+		}
 		return nil
 
 	default:

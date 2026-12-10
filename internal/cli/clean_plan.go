@@ -3,6 +3,7 @@ package cli
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"time"
 
@@ -11,16 +12,26 @@ import (
 	"github.com/tiroq/macdiag/internal/app/cleanup/plan"
 )
 
+// scanPipForPlan is the planning scan seam; tests replace it.
+var scanPipForPlan = func(ctx context.Context) native.PipReport {
+	return native.NewPipAdapter(native.PipOptions{}).Scan(ctx)
+}
+
 // runCleanupPlan scans pip, builds a bounded plan and persists it. Discovery
-// and planning never delete files.
+// and planning never delete files. A verified inventory with no removable
+// wheel is a no-op: no plan is saved and no Apply command is offered.
 var runCleanupPlan = func(cmd *cobra.Command, f cleanFlags) error {
 	if f.Product != native.PipAdapterID {
 		return fmt.Errorf("%w: product %q; only pip planning is implemented", plan.ErrPlanProduct, f.Product)
 	}
 	ctx, cancel := context.WithTimeout(cmd.Context(), 90*time.Second)
 	defer cancel()
-	report := native.NewPipAdapter(native.PipOptions{}).Scan(ctx)
+	report := scanPipForPlan(ctx)
 	p, err := plan.Build(time.Now(), report, plan.DefaultTTL)
+	if errors.Is(err, plan.ErrNoEligibleTargets) {
+		printNoEligibleTargets(cmd, f, report)
+		return nil
+	}
 	if err != nil {
 		return err
 	}
@@ -56,6 +67,43 @@ var runCleanupPlan = func(cmd *cobra.Command, f cleanFlags) error {
 	fmt.Fprintf(out, "Saved: %s\n", path)
 	fmt.Fprintf(out, "Apply with: macdiag clean --apply %s --confirm %s\n", p.PlanID, p.PlanID)
 	return nil
+}
+
+// printNoEligibleTargets reports a complete inventory with nothing removable.
+// It is deliberately distinct from a partial or unsupported scan, which Build
+// rejects as an error instead.
+func printNoEligibleTargets(cmd *cobra.Command, f cleanFlags, report native.PipReport) {
+	out := cmd.OutOrStdout()
+	if f.JSON {
+		encoder := json.NewEncoder(out)
+		encoder.SetIndent("", "  ")
+		_ = encoder.Encode(struct {
+			Status    string       `json:"status"`
+			State     native.State `json:"state"`
+			CacheRoot string       `json:"cache_root"`
+			WheelRoot string       `json:"wheel_root"`
+			Targets   int          `json:"targets"`
+			Blocked   int          `json:"blocked"`
+			Unknown   int          `json:"unknown_objects"`
+			HTTPCache string       `json:"http_cache,omitempty"`
+			PlanSaved bool         `json:"plan_saved"`
+		}{
+			Status: "no_eligible_targets", State: report.State,
+			CacheRoot: report.CacheCanonicalRoot, WheelRoot: report.WheelRoot,
+			Targets: 0, Blocked: len(report.Blocked), Unknown: len(report.UnknownObjects),
+			HTTPCache: report.HTTPCacheRoot, PlanSaved: false,
+		})
+		return
+	}
+	fmt.Fprintln(out, "Status: no_eligible_targets")
+	fmt.Fprintf(out, "Adapter: %s v%s state=%s\n", report.AdapterID, report.AdapterVersion, report.State)
+	fmt.Fprintf(out, "Cache root: %s\n", report.CacheCanonicalRoot)
+	fmt.Fprintf(out, "Wheel cache: %s\n", report.WheelRoot)
+	fmt.Fprintf(out, "Targets: 0; blocked: %d; unknown: %d\n", len(report.Blocked), len(report.UnknownObjects))
+	for _, object := range report.UnknownObjects {
+		fmt.Fprintf(out, "  unknown [%s] %s: %s\n", object.Kind, object.RelativePath, object.Reason)
+	}
+	fmt.Fprintln(out, "No cleanup plan was saved and no Apply command is available for an empty plan.")
 }
 
 // runCleanupApply loads a persisted plan and executes it after revalidation.

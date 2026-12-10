@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strings"
 	"syscall"
 	"time"
@@ -20,10 +21,12 @@ import (
 )
 
 const (
-	// SchemaVersion identifies the serialized plan contract.
-	SchemaVersion = 1
-	// PolicyVersion identifies executor safety semantics.
-	PolicyVersion = "1"
+	// SchemaVersion identifies the serialized plan contract. Version 2 records
+	// nested wheel paths and their directory identity chains.
+	SchemaVersion = 2
+	// PolicyVersion identifies executor safety semantics. Policy 2 requires
+	// nested-path ancestor revalidation and native pip inventory evidence.
+	PolicyVersion = "2"
 	// DefaultTTL bounds how long a plan may be applied.
 	DefaultTTL = 15 * time.Minute
 	// MaxTargets bounds one plan independently of inventory budgets.
@@ -41,23 +44,17 @@ var (
 	ErrPlanProduct = errors.New("cleanup planning is not supported for this product")
 	// ErrPlanLimit marks plans exceeding bounded size.
 	ErrPlanLimit = errors.New("cleanup plan exceeds its bounded size")
+	// ErrNoEligibleTargets marks a verified inventory with nothing removable.
+	// An empty plan is a no-op, never a successful cleanup.
+	ErrNoEligibleTargets = errors.New("no eligible cleanup targets")
 )
 
 var planIDPattern = regexp.MustCompile(`^plan-[0-9a-f]{16}$`)
 
-// validTargetPath accepts exactly wheels/<hash>/<name>.whl with no dot
-// components. A regex over [^/]+ would still admit "wheels/../x.whl".
+// validTargetPath accepts exactly wheels/<hex>{1,4}/<name>.whl. The shape is
+// shared with discovery so nested pip paths pass the same gate everywhere.
 func validTargetPath(relative string) bool {
-	parts := strings.Split(relative, "/")
-	if len(parts) != 3 || parts[0] != "wheels" {
-		return false
-	}
-	for _, part := range parts[1:] {
-		if part == "" || part == "." || part == ".." {
-			return false
-		}
-	}
-	return len(parts[2]) > len(".whl") && strings.HasSuffix(parts[2], ".whl")
+	return native.IsWheelRelativePath(relative)
 }
 
 // Target is one exact wheel-cache file identity captured at plan time.
@@ -72,6 +69,13 @@ type Target struct {
 	Size            uint64 `json:"size"`
 	Allocated       uint64 `json:"allocated_bytes"`
 	ModTimeUnixNano int64  `json:"mtime_unix_nano"`
+}
+
+// Directory is one verified ancestor of a target inside the cache root.
+type Directory struct {
+	RelativePath string `json:"relative_path"`
+	Device       uint64 `json:"device"`
+	Inode        uint64 `json:"inode"`
 }
 
 // BlockedOperation is inventory evidence that is deliberately excluded.
@@ -102,6 +106,7 @@ type Plan struct {
 
 	Preconditions []string           `json:"preconditions"`
 	Targets       []Target           `json:"targets"`
+	Directories   []Directory        `json:"directories"`
 	Blocked       []BlockedOperation `json:"blocked_operations"`
 
 	EstimatedReclaimMin uint64 `json:"estimated_reclaim_min_bytes"`
@@ -118,8 +123,10 @@ var planPreconditions = []string{
 	"exact plan confirmation supplied at apply",
 	"cache root canonical boundary, device and inode revalidated at apply",
 	"no concurrent pip activity at apply",
+	"every target is listed by installed pip cache inventory (pip cache list --format=abspath)",
 	"every target revalidated: regular .whl, link count 1, expected parent, device, inode, size and modification time",
-	"only <cache>/wheels/<hash>/<file>.whl is removed; no directory, HTTP cache, environment, installed package or configuration is touched",
+	"every ancestor directory revalidated: real directory, unchanged device and inode, no symlink",
+	"only <cache>/wheels/<hex>/.../<file>.whl is removed; no directory, origin.json, HTTP cache, environment, installed package or configuration is touched",
 }
 
 // Build converts a verified pip report into a plan. It refuses ambiguous,
@@ -148,6 +155,18 @@ func Build(now time.Time, report native.PipReport, ttl time.Duration) (Plan, err
 	}
 	if len(report.Targets) > MaxTargets {
 		return Plan{}, fmt.Errorf("%w: %d targets exceed %d", ErrPlanLimit, len(report.Targets), MaxTargets)
+	}
+	if len(report.Targets) == 0 {
+		return Plan{}, fmt.Errorf("%w: verified pip wheel inventory contains no removable wheel", ErrNoEligibleTargets)
+	}
+
+	reported := make([]Directory, 0, len(report.Directories))
+	for _, dir := range report.Directories {
+		reported = append(reported, Directory{
+			RelativePath: filepath.ToSlash(dir.RelativePath),
+			Device:       dir.Device,
+			Inode:        dir.Inode,
+		})
 	}
 
 	p := Plan{
@@ -200,6 +219,11 @@ func Build(now time.Time, report native.PipReport, ttl time.Duration) (Plan, err
 	for _, blocked := range report.Blocked {
 		p.Blocked = append(p.Blocked, BlockedOperation{RelativePath: blocked.RelativePath, Reason: blocked.Reason})
 	}
+	directories, err := chainDirectories(p.CacheDevice, p.Targets, reported)
+	if err != nil {
+		return Plan{}, err
+	}
+	p.Directories = directories
 	if free, err := FreeBytes(report.CacheCanonicalRoot); err == nil {
 		p.FreeBytesBefore = &free
 	}
@@ -214,6 +238,55 @@ func Build(now time.Time, report native.PipReport, ttl time.Duration) (Plan, err
 }
 
 func planIDFor(digest string) string { return "plan-" + digest[:16] }
+
+// chainDirectories validates every target's ancestor chain against reported
+// directory identities and returns only the directories that contain a target.
+// Every ancestor must be present, on the cache device, and the immediate parent
+// must match the target's recorded parent identity.
+func chainDirectories(cacheDevice uint64, targets []Target, reported []Directory) ([]Directory, error) {
+	index := make(map[string]Directory, len(reported))
+	for _, dir := range reported {
+		if !native.IsWheelDirectoryPath(dir.RelativePath) {
+			return nil, fmt.Errorf("%w: directory outside wheel cache shape: %q", ErrPlanInvalid, dir.RelativePath)
+		}
+		if dir.Device == 0 || dir.Inode == 0 || dir.Device != cacheDevice {
+			return nil, fmt.Errorf("%w: directory identity is incomplete or on another device: %q", ErrPlanInvalid, dir.RelativePath)
+		}
+		if _, duplicate := index[dir.RelativePath]; duplicate {
+			return nil, fmt.Errorf("%w: duplicate directory %q", ErrPlanInvalid, dir.RelativePath)
+		}
+		index[dir.RelativePath] = dir
+	}
+
+	used := make(map[string]Directory)
+	for _, target := range targets {
+		if target.Device != cacheDevice || target.ParentDevice != cacheDevice {
+			return nil, fmt.Errorf("%w: target is not on the cache device: %q", ErrPlanInvalid, target.RelativePath)
+		}
+		ancestors := native.WheelAncestors(target.RelativePath)
+		if len(ancestors) == 0 {
+			return nil, fmt.Errorf("%w: target has no directory chain: %q", ErrPlanInvalid, target.RelativePath)
+		}
+		for _, ancestor := range ancestors {
+			dir, ok := index[ancestor]
+			if !ok {
+				return nil, fmt.Errorf("%w: target ancestor %q is not verified for %q", ErrPlanInvalid, ancestor, target.RelativePath)
+			}
+			used[ancestor] = dir
+		}
+		parent := index[ancestors[len(ancestors)-1]]
+		if parent.Device != target.ParentDevice || parent.Inode != target.ParentInode {
+			return nil, fmt.Errorf("%w: target parent identity does not match the verified directory: %q", ErrPlanInvalid, target.RelativePath)
+		}
+	}
+
+	directories := make([]Directory, 0, len(used))
+	for relative, dir := range used {
+		directories = append(directories, Directory{RelativePath: relative, Device: dir.Device, Inode: dir.Inode})
+	}
+	sort.Slice(directories, func(i, j int) bool { return directories[i].RelativePath < directories[j].RelativePath })
+	return directories, nil
+}
 
 // computeDigest hashes the plan with Digest and PlanID blanked, since PlanID is
 // derived from the digest. Field order is fixed by the struct, so the encoding
@@ -253,6 +326,9 @@ func (p Plan) ValidateFormat() error {
 	if len(p.Targets) > MaxTargets {
 		return fmt.Errorf("%w: %d targets", ErrPlanLimit, len(p.Targets))
 	}
+	if len(p.Targets) == 0 {
+		return fmt.Errorf("%w: plan contains no targets; an empty plan is not executable", ErrPlanInvalid)
+	}
 	var total uint64
 	seen := make(map[string]struct{}, len(p.Targets))
 	for _, target := range p.Targets {
@@ -273,6 +349,18 @@ func (p Plan) ValidateFormat() error {
 	}
 	if total != p.EstimatedReclaimMax {
 		return fmt.Errorf("%w: reclaim estimate does not match targets", ErrPlanInvalid)
+	}
+	directories, err := chainDirectories(p.CacheDevice, p.Targets, p.Directories)
+	if err != nil {
+		return err
+	}
+	if len(directories) != len(p.Directories) {
+		return fmt.Errorf("%w: plan carries directories that contain no target", ErrPlanInvalid)
+	}
+	for index := range directories {
+		if directories[index] != p.Directories[index] {
+			return fmt.Errorf("%w: plan directories are not the verified target ancestors", ErrPlanInvalid)
+		}
 	}
 	digest, err := p.computeDigest()
 	if err != nil {

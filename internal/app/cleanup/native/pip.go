@@ -18,11 +18,63 @@ import (
 
 const (
 	PipAdapterID      = "pip"
-	PipAdapterVersion = "1"
+	PipAdapterVersion = "2"
 	PipProduct        = "pip"
+
+	// wheelMaxDirDepth is the deepest pip hash chain below wheels. pip nests
+	// sha224 keys as <h[:2]>/<h[2:4]>/<h[4:6]>/<h[6:]>; older pips used fewer
+	// levels, so 1..wheelMaxDirDepth is accepted.
+	wheelMaxDirDepth = 4
 )
 
 var pipVersionPattern = regexp.MustCompile(`^pip\s+(\S+)\s+from\s+(.+?)\s+\(python\s+([^)]*)\)`)
+
+// wheelHashDirPattern is one hex component of a pip cache hash chain.
+var wheelHashDirPattern = regexp.MustCompile(`^[0-9a-f]{2,}$`)
+
+// IsWheelRelativePath accepts wheels/<hex>{1,4}/<name>.whl with no dot
+// components. A regex over [^/]+ would still admit "wheels/../x.whl".
+func IsWheelRelativePath(relative string) bool {
+	parts := strings.Split(relative, "/")
+	if len(parts) < 3 || len(parts) > wheelMaxDirDepth+2 || parts[0] != "wheels" {
+		return false
+	}
+	for _, dir := range parts[1 : len(parts)-1] {
+		if !wheelHashDirPattern.MatchString(dir) {
+			return false
+		}
+	}
+	name := parts[len(parts)-1]
+	return len(name) > len(".whl") && strings.HasSuffix(name, ".whl")
+}
+
+// IsWheelDirectoryPath accepts wheels or wheels/<hex>{1,4}.
+func IsWheelDirectoryPath(relative string) bool {
+	parts := strings.Split(relative, "/")
+	if len(parts) < 1 || len(parts) > wheelMaxDirDepth+1 || parts[0] != "wheels" {
+		return false
+	}
+	for _, dir := range parts[1:] {
+		if !wheelHashDirPattern.MatchString(dir) {
+			return false
+		}
+	}
+	return true
+}
+
+// WheelAncestors lists every wheel-cache directory containing relative, from
+// wheels down to the immediate parent. Callers validate the path first.
+func WheelAncestors(relative string) []string {
+	parts := strings.Split(relative, "/")
+	if len(parts) < 2 {
+		return nil
+	}
+	dirs := make([]string, 0, len(parts)-1)
+	for index := 1; index < len(parts); index++ {
+		dirs = append(dirs, strings.Join(parts[:index], "/"))
+	}
+	return dirs
+}
 
 var pipCommandEnvironment = []string{
 	"PIP_DISABLE_PIP_VERSION_CHECK=1",
@@ -74,6 +126,15 @@ type PipTarget struct {
 	FileType        string `json:"file_type"`
 }
 
+// PipDirectory is one verified directory in a wheel-cache chain. Plans record
+// them so the executor can detect replaced ancestors.
+type PipDirectory struct {
+	Path         string `json:"path"`
+	RelativePath string `json:"relative_path"`
+	Device       uint64 `json:"device"`
+	Inode        uint64 `json:"inode"`
+}
+
 // PipBlocked is a wheel-cache object inventory refused to make removable.
 type PipBlocked struct {
 	Path         string `json:"path"`
@@ -98,6 +159,7 @@ type PipReport struct {
 	WheelRoot          string           `json:"wheel_root,omitempty"`
 	HTTPCacheRoot      string           `json:"http_cache_root,omitempty"`
 	Targets            []PipTarget      `json:"targets"`
+	Directories        []PipDirectory   `json:"directories,omitempty"`
 	UnknownObjects     []UnknownObject  `json:"unknown_objects,omitempty"`
 	Blocked            []PipBlocked     `json:"blocked_operations,omitempty"`
 	ProtectedRoots     []string         `json:"protected_roots,omitempty"`
@@ -242,13 +304,28 @@ func (a *PipAdapter) Scan(ctx context.Context) PipReport {
 		report.HTTPCacheRoot = httpRoot
 	}
 
-	scan := a.scanWheels(report.WheelRoot, report.CacheCanonicalRoot)
+	nativePaths, nativeEvidence, nativeErr := a.nativeWheelInventory(ctx, report.Interpreters, report.WheelRoot, report.CacheCanonicalRoot)
+	report.Evidence = append(report.Evidence, nativeEvidence...)
+	if nativeErr != nil {
+		report.State = StateUnknown
+		report.Blockers = append(report.Blockers, "native wheel inventory unavailable: "+nativeErr.Error())
+		return report
+	}
+
+	scan := a.scanWheels(ctx, report.WheelRoot, report.CacheDevice, nativePaths)
 	report.Targets = scan.targets
+	report.Directories = scan.directories
 	report.Blocked = scan.blocked
 	report.UnknownObjects = scan.unknown
 	report.ActiveTransactions = scan.active
 	report.State = scan.state
 	report.Blockers = append(report.Blockers, scan.blockers...)
+	if report.State == StateDetected && len(report.Targets) == 0 {
+		report.Evidence = append(report.Evidence, Evidence{
+			Key: "eligible_targets", Value: "none",
+			Source: "verified wheel inventory contains no removable wheel",
+		})
+	}
 
 	report.Evidence = append(report.Evidence,
 		Evidence{Key: "cache_root", Value: report.CacheCanonicalRoot, Source: "pip cache dir"},
@@ -431,19 +508,116 @@ func pipProtectedRoots(interpreters []PipInterpreter, home string) []protectedPa
 	return protected
 }
 
-type pipScan struct {
-	targets  []PipTarget
-	blocked  []PipBlocked
-	unknown  []UnknownObject
-	active   bool
-	state    State
-	blockers []string
+// nativeWheelInventory collects the union of wheel paths that installed pip
+// reports for every interpreter sharing the verified cache root. pip is
+// authoritative: a wheel-shaped file it does not list is never eligible.
+func (a *PipAdapter) nativeWheelInventory(ctx context.Context, interpreters []PipInterpreter, wheelRoot, cacheRoot string) (map[string]struct{}, []Evidence, error) {
+	paths := make(map[string]struct{})
+	evidence := []Evidence{}
+	inspected := 0
+	for _, interpreter := range interpreters {
+		if interpreter.State != StateDetected || interpreter.CacheCanonicalRoot != cacheRoot {
+			continue
+		}
+		if ctx.Err() != nil {
+			return nil, evidence, fmt.Errorf("cancelled before native inventory: %w", ctx.Err())
+		}
+		if infoOut, infoErr := a.command(ctx, interpreter.Executable, "-m", "pip", "cache", "info"); infoErr == nil {
+			evidence = append(evidence, Evidence{
+				Key:    "native_cache_info",
+				Value:  oneLine(infoOut),
+				Source: interpreter.Executable + " -m pip cache info",
+			})
+		}
+		out, err := a.command(ctx, interpreter.Executable, "-m", "pip", "cache", "list", "--format=abspath")
+		if err != nil {
+			return nil, evidence, fmt.Errorf("%s: pip cache list --format=abspath: %w", interpreter.Executable, err)
+		}
+		found := 0
+		for _, line := range strings.Split(out, "\n") {
+			line = strings.TrimSpace(line)
+			if line == "" {
+				continue
+			}
+			if !filepath.IsAbs(line) {
+				return nil, evidence, fmt.Errorf("%s: native wheel inventory returned a non-absolute path", interpreter.Executable)
+			}
+			cleaned := filepath.Clean(line)
+			if _, ok := relativeWheelPath(wheelRoot, cleaned); !ok {
+				return nil, evidence, fmt.Errorf("%s: native wheel path is outside the verified wheel cache: %s", interpreter.Executable, cleaned)
+			}
+			if _, seen := paths[cleaned]; !seen {
+				if uint64(len(paths)) >= a.opts.MaxEntries {
+					return nil, evidence, fmt.Errorf("%s: native wheel inventory exceeds the entry budget", interpreter.Executable)
+				}
+				paths[cleaned] = struct{}{}
+			}
+			found++
+		}
+		inspected++
+		evidence = append(evidence, Evidence{
+			Key:    "native_wheel_inventory",
+			Value:  fmt.Sprintf("%s: %d wheel file(s)", interpreter.Executable, found),
+			Source: "pip cache list --format=abspath",
+		})
+	}
+	if inspected == 0 {
+		return nil, evidence, fmt.Errorf("no interpreter sharing the verified cache root produced native wheel inventory")
+	}
+	evidence = append(evidence, Evidence{
+		Key:    "native_wheel_total",
+		Value:  fmt.Sprintf("%d distinct wheel file(s) across %d interpreter(s)", len(paths), inspected),
+		Source: "pip cache list --format=abspath",
+	})
+	return paths, evidence, nil
 }
 
-// scanWheels walks exactly <cache>/wheels/<hash>/<file>. Anything else under
-// wheels is recorded, never removed. Directories are never removal targets.
-func (a *PipAdapter) scanWheels(wheelRoot, canonicalRoot string) pipScan {
-	scan := pipScan{targets: []PipTarget{}, blocked: []PipBlocked{}, unknown: []UnknownObject{}, state: StateDetected}
+// relativeWheelPath accepts only absolute paths shaped like a pip wheel entry
+// below the verified wheels root.
+func relativeWheelPath(wheelRoot, path string) (string, bool) {
+	if path == wheelRoot || !within(wheelRoot, path) {
+		return "", false
+	}
+	relative, err := filepath.Rel(wheelRoot, path)
+	if err != nil {
+		return "", false
+	}
+	relative = filepath.ToSlash(relative)
+	if !IsWheelRelativePath("wheels/" + relative) {
+		return "", false
+	}
+	return relative, true
+}
+
+func oneLine(text string) string {
+	value := strings.Join(strings.Fields(text), " ")
+	if len(value) > 400 {
+		value = value[:400] + "..."
+	}
+	return value
+}
+
+type pipScan struct {
+	targets     []PipTarget
+	blocked     []PipBlocked
+	unknown     []UnknownObject
+	directories []PipDirectory
+	observed    map[string]struct{}
+	active      bool
+	state       State
+	blockers    []string
+}
+
+// scanWheels walks the verified wheels root without following symlinks. It
+// records every directory chain so plans can detect replaced ancestors, and it
+// marks a wheel file eligible only when pip's own inventory named that exact
+// path. origin.json, HTTP caches, non-wheel files, unknown objects and
+// directories are recorded but never removal targets.
+func (a *PipAdapter) scanWheels(ctx context.Context, wheelRoot string, wheelDevice uint64, nativePaths map[string]struct{}) pipScan {
+	scan := pipScan{
+		targets: []PipTarget{}, blocked: []PipBlocked{}, unknown: []UnknownObject{},
+		directories: []PipDirectory{}, observed: make(map[string]struct{}), state: StateDetected,
+	}
 	markPartial := func(note string) {
 		scan.state = StatePartial
 		scan.blockers = append(scan.blockers, note)
@@ -454,6 +628,9 @@ func (a *PipAdapter) scanWheels(wheelRoot, canonicalRoot string) pipScan {
 	rootInfo, err := os.Lstat(wheelRoot)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
+			if len(nativePaths) > 0 {
+				markPartial("wheel cache root disappeared after native inventory")
+			}
 			return scan
 		}
 		markPartial("wheel cache root stat failed: " + err.Error())
@@ -463,67 +640,54 @@ func (a *PipAdapter) scanWheels(wheelRoot, canonicalRoot string) pipScan {
 		markPartial("wheel cache root is not a real directory")
 		return scan
 	}
-	hashDirs, err := os.ReadDir(wheelRoot)
-	if err != nil {
-		markPartial("wheel cache root not readable: " + err.Error())
+	rootStat, ok := rootInfo.Sys().(*syscall.Stat_t)
+	if !ok {
+		markPartial("wheel cache root metadata unavailable")
 		return scan
 	}
+	if uint64(rootStat.Dev) != wheelDevice {
+		markPartial("wheel cache root is on an unexpected device")
+		return scan
+	}
+	scan.directories = append(scan.directories, PipDirectory{
+		Path: wheelRoot, RelativePath: "wheels",
+		Device: uint64(rootStat.Dev), Inode: uint64(rootStat.Ino),
+	})
+
 	var entries uint64
-	for _, hashDir := range hashDirs {
-		if entries++; entries > a.opts.MaxEntries {
+	budget := func() bool {
+		entries++
+		if entries > a.opts.MaxEntries {
 			markPartial("entry budget exceeded")
-			return scan
+			return false
 		}
-		// A transient marker of any file type directly under wheels means an
-		// in-flight transaction: never inventory past it.
-		if isTransientMarker(hashDir.Name()) {
-			scan.active = true
-			scan.blocked = append(scan.blocked, PipBlocked{
-				Path: filepath.Join(wheelRoot, hashDir.Name()), RelativePath: filepath.Join("wheels", hashDir.Name()),
-				Reason: "transient package activity marker",
-			})
-			continue
-		}
-		dirPath := filepath.Join(wheelRoot, hashDir.Name())
-		dirRel := filepath.Join("wheels", hashDir.Name())
-		dirInfo, err := os.Lstat(dirPath)
+		return true
+	}
+
+	var walk func(absDir, relDir string, depth int, dirDev, dirIno uint64) bool
+	walk = func(absDir, relDir string, depth int, dirDev, dirIno uint64) bool {
+		children, err := os.ReadDir(absDir)
 		if err != nil {
-			markPartial("wheel directory stat failed: " + dirRel)
-			continue
-		}
-		if dirInfo.Mode()&os.ModeSymlink != 0 || !dirInfo.IsDir() {
-			scan.blocked = append(scan.blocked, PipBlocked{Path: dirPath, RelativePath: dirRel, Reason: "wheel cache entry is not a real directory"})
-			recordUnknown(dirPath, dirRel, "not_directory", "unexpected object directly under wheels")
-			continue
-		}
-		if storage.IsDataless(dirInfo) {
-			markPartial("dataless wheel directory skipped: " + dirRel)
-			recordUnknown(dirPath, dirRel, "dataless", "dataless directory not enumerated")
-			continue
-		}
-		dirStat, ok := dirInfo.Sys().(*syscall.Stat_t)
-		if !ok {
-			markPartial("wheel directory metadata unavailable: " + dirRel)
-			continue
-		}
-		children, err := os.ReadDir(dirPath)
-		if err != nil {
-			markPartial("wheel directory not readable: " + dirRel)
-			continue
+			markPartial("wheel directory not readable: " + relDir)
+			return true
 		}
 		for _, child := range children {
-			if entries++; entries > a.opts.MaxEntries {
-				markPartial("entry budget exceeded")
-				return scan
+			if ctx.Err() != nil {
+				markPartial("inventory cancelled: " + ctx.Err().Error())
+				return false
 			}
-			abs := filepath.Join(dirPath, child.Name())
-			rel := filepath.Join(dirRel, child.Name())
-			info, err := os.Lstat(abs)
+			if !budget() {
+				return false
+			}
+			name := child.Name()
+			abs := filepath.Join(absDir, name)
+			rel := relDir + "/" + name
+			info, err := child.Info()
 			if err != nil {
-				markPartial("wheel stat failed: " + rel)
+				markPartial("wheel entry stat failed: " + rel)
 				continue
 			}
-			if isTransientMarker(child.Name()) {
+			if isTransientMarker(name) {
 				scan.active = true
 				scan.blocked = append(scan.blocked, PipBlocked{Path: abs, RelativePath: rel, Reason: "transient package activity marker"})
 				recordUnknown(abs, rel, "transient", "transient marker; concurrent activity not disprovable")
@@ -534,28 +698,73 @@ func (a *PipAdapter) scanWheels(wheelRoot, canonicalRoot string) pipScan {
 				recordUnknown(abs, rel, "symlink", "symlink not followed")
 				continue
 			}
+			stat, ok := info.Sys().(*syscall.Stat_t)
+			if !ok {
+				markPartial("wheel entry metadata unavailable: " + rel)
+				continue
+			}
+			if uint64(stat.Dev) != wheelDevice {
+				recordUnknown(abs, rel, "device_boundary", "device boundary; not traversed or inventoried")
+				markPartial("mount boundary skipped: " + rel)
+				continue
+			}
+			if info.IsDir() {
+				if depth >= wheelMaxDirDepth {
+					recordUnknown(abs, rel, "too_deep", "wheel cache nesting exceeds the verified pip layout")
+					continue
+				}
+				if !wheelHashDirPattern.MatchString(name) {
+					recordUnknown(abs, rel, "unrecognized_directory", "directory does not match pip hash-chain naming")
+					continue
+				}
+				if storage.IsDataless(info) {
+					recordUnknown(abs, rel, "dataless", "dataless directory not enumerated")
+					markPartial("dataless wheel directory skipped: " + rel)
+					continue
+				}
+				scan.directories = append(scan.directories, PipDirectory{
+					Path: abs, RelativePath: rel, Device: uint64(stat.Dev), Inode: uint64(stat.Ino),
+				})
+				if !walk(abs, rel, depth+1, uint64(stat.Dev), uint64(stat.Ino)) {
+					return false
+				}
+				continue
+			}
 			if !info.Mode().IsRegular() {
 				scan.blocked = append(scan.blocked, PipBlocked{Path: abs, RelativePath: rel, Reason: "not a regular wheel file"})
 				recordUnknown(abs, rel, "not_regular", "only regular .whl files are removal candidates")
 				continue
 			}
-			name := child.Name()
 			if !strings.HasSuffix(name, ".whl") {
-				recordUnknown(abs, rel, "unrecognized", "regular file without .whl suffix")
+				if name == "origin.json" {
+					recordUnknown(abs, rel, "metadata", "pip wheel origin metadata preserved")
+				} else {
+					recordUnknown(abs, rel, "unrecognized", "regular file without .whl suffix")
+				}
 				continue
 			}
-			stat, ok := info.Sys().(*syscall.Stat_t)
-			if !ok {
-				markPartial("wheel metadata unavailable: " + rel)
+			// Native evidence gates eligibility: a wheel-shaped file that pip
+			// does not list is preserved. Listing it also satisfies the walk
+			// coverage check even when the object is later blocked.
+			if _, native := nativePaths[abs]; !native {
+				recordUnknown(abs, rel, "unverified", "not listed by pip cache list --format=abspath")
+				continue
+			}
+			scan.observed[abs] = struct{}{}
+			// Hardlinked wheels are blocked even when pip lists them: alias
+			// ownership cannot be resolved.
+			if uint64(stat.Nlink) > 1 {
+				scan.blocked = append(scan.blocked, PipBlocked{Path: abs, RelativePath: rel, Reason: "multiply-linked file; alias ownership unresolved"})
+				continue
+			}
+			if !IsWheelRelativePath(rel) {
+				scan.blocked = append(scan.blocked, PipBlocked{Path: abs, RelativePath: rel, Reason: "wheel path does not match the pip cache layout"})
+				recordUnknown(abs, rel, "layout", "wheel path outside the verified nested layout")
 				continue
 			}
 			if storage.IsDataless(info) {
 				scan.blocked = append(scan.blocked, PipBlocked{Path: abs, RelativePath: rel, Reason: "dataless placeholder; content not local"})
 				recordUnknown(abs, rel, "dataless", "dataless file not classified as removable")
-				continue
-			}
-			if uint64(stat.Nlink) > 1 {
-				scan.blocked = append(scan.blocked, PipBlocked{Path: abs, RelativePath: rel, Reason: "multiply-linked file; alias ownership unresolved"})
 				continue
 			}
 			allocated, ok := allocatedBytes(stat.Blocks)
@@ -568,8 +777,8 @@ func (a *PipAdapter) scanWheels(wheelRoot, canonicalRoot string) pipScan {
 				RelativePath:    rel,
 				Device:          uint64(stat.Dev),
 				Inode:           uint64(stat.Ino),
-				ParentDevice:    uint64(dirStat.Dev),
-				ParentInode:     uint64(dirStat.Ino),
+				ParentDevice:    dirDev,
+				ParentInode:     dirIno,
 				LinkCount:       uint64(stat.Nlink),
 				Size:            uint64(maxInt64(info.Size())),
 				Allocated:       allocated,
@@ -577,6 +786,16 @@ func (a *PipAdapter) scanWheels(wheelRoot, canonicalRoot string) pipScan {
 				FileType:        fileType(info.Mode()),
 			})
 		}
+		return true
+	}
+	if !walk(wheelRoot, "wheels", 0, uint64(rootStat.Dev), uint64(rootStat.Ino)) {
+		return scan
+	}
+	for abs := range nativePaths {
+		if _, seen := scan.observed[abs]; seen {
+			continue
+		}
+		markPartial("pip cache list names a wheel the inventory walk did not observe: " + abs)
 	}
 	return scan
 }

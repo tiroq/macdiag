@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"path/filepath"
 	"strings"
 	"syscall"
 	"time"
@@ -176,21 +175,27 @@ func Apply(ctx context.Context, p Plan, opts Options) (Report, error) {
 		report.FreeBytesBefore = &free
 	}
 
-	// Preflight every target before any removal: a plan whose identities no
-	// longer hold is rejected as a whole.
-	if err := scanMarkers(root, "wheels"); err != nil {
-		return reject(err.Error())
+	// Preflight every ancestor and target before any removal: a plan whose
+	// identities no longer hold is rejected as a whole.
+	directories := make(map[string]Directory, len(p.Directories))
+	for _, dir := range p.Directories {
+		directories[dir.RelativePath] = dir
 	}
-	checkedParents := make(map[string]struct{})
+	checked := make(map[string]struct{})
 	for _, target := range p.Targets {
-		parent := filepath.Dir(target.RelativePath)
-		if _, done := checkedParents[parent]; !done {
-			checkedParents[parent] = struct{}{}
-			if err := scanMarkers(root, parent); err != nil {
+		for _, ancestor := range native.WheelAncestors(target.RelativePath) {
+			if _, done := checked[ancestor]; done {
+				continue
+			}
+			checked[ancestor] = struct{}{}
+			if err := verifyDirectory(root, ancestor, directories); err != nil {
+				return reject(fmt.Sprintf("%s: %v", ancestor, err))
+			}
+			if err := scanMarkers(root, ancestor); err != nil {
 				return reject(err.Error())
 			}
 		}
-		if err := verifyTarget(root, target); err != nil {
+		if err := verifyTarget(root, target, directories); err != nil {
 			return reject(fmt.Sprintf("%s: %v", target.RelativePath, err))
 		}
 	}
@@ -211,17 +216,28 @@ func Apply(ctx context.Context, p Plan, opts Options) (Report, error) {
 			report.Operations = append(report.Operations, operation)
 			continue
 		}
-		// Recheck markers immediately before every unlink so a marker that
-		// appears after preflight blocks every remaining target in that parent.
-		parent := filepath.Dir(target.RelativePath)
-		if err := scanMarkers(root, parent); err != nil {
+		// Recheck every ancestor and marker immediately before each unlink so a
+		// marker or replaced directory appearing after preflight blocks the
+		// remaining target.
+		blockedReason := ""
+		for _, ancestor := range native.WheelAncestors(target.RelativePath) {
+			if err := verifyDirectory(root, ancestor, directories); err != nil {
+				blockedReason = "ancestor changed after preflight: " + err.Error()
+				break
+			}
+			if err := scanMarkers(root, ancestor); err != nil {
+				blockedReason = err.Error()
+				break
+			}
+		}
+		if blockedReason != "" {
 			operation.Status = "skipped"
-			operation.Reason = err.Error()
+			operation.Reason = blockedReason
 			report.Skipped++
 			report.Operations = append(report.Operations, operation)
 			continue
 		}
-		if err := verifyTarget(root, target); err != nil {
+		if err := verifyTarget(root, target, directories); err != nil {
 			operation.Status = "skipped"
 			operation.Reason = "identity changed after preflight: " + err.Error()
 			report.Skipped++
@@ -310,12 +326,46 @@ func isTerminalReader(in io.Reader) bool {
 	return info.Mode()&os.ModeCharDevice != 0
 }
 
-func verifyTarget(root *os.Root, target Target) error {
+// verifyDirectory revalidates one planned ancestor inside the pinned cache
+// root: a real directory, never a symlink, with unchanged device and inode.
+func verifyDirectory(root *os.Root, relative string, directories map[string]Directory) error {
+	if !native.IsWheelDirectoryPath(relative) {
+		return fmt.Errorf("not a wheel-cache directory path")
+	}
+	want, ok := directories[relative]
+	if !ok {
+		return fmt.Errorf("directory identity is not in the plan")
+	}
+	info, err := root.Lstat(relative)
+	if err != nil {
+		return fmt.Errorf("directory stat: %w", err)
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		return fmt.Errorf("directory is a symlink")
+	}
+	if !info.IsDir() {
+		return fmt.Errorf("directory is not a directory")
+	}
+	stat, ok := info.Sys().(*syscall.Stat_t)
+	if !ok {
+		return fmt.Errorf("directory metadata unavailable")
+	}
+	if uint64(stat.Dev) != want.Device || uint64(stat.Ino) != want.Inode {
+		return fmt.Errorf("directory device or inode changed")
+	}
+	return nil
+}
+
+func verifyTarget(root *os.Root, target Target, directories map[string]Directory) error {
 	if !validTargetPath(target.RelativePath) {
 		return fmt.Errorf("not a wheel-cache relative path")
 	}
-	parts := strings.Split(target.RelativePath, "/")
-	parentRel := filepath.Join(parts[0], parts[1])
+	ancestors := native.WheelAncestors(target.RelativePath)
+	parentRel := ancestors[len(ancestors)-1]
+	want, ok := directories[parentRel]
+	if !ok {
+		return fmt.Errorf("parent directory identity is not in the plan")
+	}
 	parentInfo, err := root.Lstat(parentRel)
 	if err != nil {
 		return fmt.Errorf("parent stat: %w", err)
@@ -330,8 +380,11 @@ func verifyTarget(root *os.Root, target Target) error {
 	if !ok {
 		return fmt.Errorf("parent metadata unavailable")
 	}
-	if uint64(parentStat.Dev) != target.ParentDevice || uint64(parentStat.Ino) != target.ParentInode {
+	if uint64(parentStat.Dev) != want.Device || uint64(parentStat.Ino) != want.Inode {
 		return fmt.Errorf("parent device or inode changed")
+	}
+	if uint64(parentStat.Dev) != target.ParentDevice || uint64(parentStat.Ino) != target.ParentInode {
+		return fmt.Errorf("parent identity does not match the planned target")
 	}
 	info, err := root.Lstat(target.RelativePath)
 	if err != nil {

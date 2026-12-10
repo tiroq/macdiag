@@ -143,26 +143,32 @@ executor target:
   read-only adapter does not rebuild.
 
 pip cache is the first executor integration target (Phase 3.2): its wheel
-layout is flat, entries are independently named, and it exposes native cache
-inspection without package-manager dependency resolution. See
-[cleanup-safety.md](cleanup-safety.md) for the pip planner and executor
+layout is a bounded nested hash chain, entries are independently named, and it
+exposes native cache inspection without package-manager dependency resolution.
+See [cleanup-safety.md](cleanup-safety.md) for the pip planner and executor
 contract.
 
 ## pip cache adapter
 
 `macdiag clean --proposals --product pip` detects `python3`/`python` on PATH,
-runs `python -m pip --version`, `python -m pip cache dir` and a metadata probe
-for `sys.executable`, `sys.version`, `sys.prefix`, `sys.base_prefix` and
-site-packages. It rejects multiple distinct cache roots, unresolved roots,
-symlinked roots or ancestry, and roots overlapping Python prefixes, virtualenvs,
-Conda environments, Homebrew data or sensitive home directories.
+runs `python -m pip --version`, `python -m pip cache dir`, `pip cache info`,
+`pip cache list --format=abspath` and a metadata probe for `sys.executable`,
+`sys.version`, `sys.prefix`, `sys.base_prefix` and site-packages. It rejects
+multiple distinct cache roots, unresolved roots, symlinked roots or ancestry,
+and roots overlapping Python prefixes, virtualenvs, Conda environments, Homebrew
+data or sensitive home directories.
 
-Only `<cache>/wheels/<hash>/*.whl` regular files with a single link are
-candidates. The `http-v2` HTTP cache, directories, non-wheel files, symlinks,
+Only `<cache>/wheels/<h[:2]>/<h[2:4]>/<h[4:6]>/<h[6:]>/*.whl` regular files with
+a single link that installed pip itself lists are candidates. The traversal is
+bounded in depth and entries, never follows symlinks, never crosses a device
+boundary and skips dataless directories. The `http-v2` HTTP cache, `origin.json`,
+directories, non-wheel files, unverified wheel-shaped files, symlinks,
 multiply-linked files, dataless files and transient `.lock`/`.tmp`/`.part`/
-`.incomplete` markers are recorded and never removed. Inventory state becomes
-`partial` on unreadable directories or entry-budget exhaustion. The adapter
-never calls `pip cache purge` and never mutates the cache.
+`.incomplete` markers are recorded and never removed. An unsupported or
+unverifiable native inventory makes the scan `unknown`; inventory state becomes
+`partial` on unreadable directories, entry-budget exhaustion, cancellation or a
+pip-listed wheel the walk did not observe. The adapter never calls `pip cache
+purge` and never mutates the cache.
 
 ## Verification
 

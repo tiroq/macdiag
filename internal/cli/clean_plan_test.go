@@ -1,0 +1,103 @@
+package cli
+
+import (
+	"bytes"
+	"context"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/spf13/cobra"
+	"github.com/tiroq/macdiag/internal/app/cleanup/native"
+)
+
+func stubPipPlanScan(t *testing.T, report native.PipReport) {
+	t.Helper()
+	previous := scanPipForPlan
+	scanPipForPlan = func(context.Context) native.PipReport { return report }
+	t.Cleanup(func() { scanPipForPlan = previous })
+}
+
+func detectedEmptyReport(cache string) native.PipReport {
+	return native.PipReport{
+		SchemaVersion:      native.SchemaVersion,
+		GeneratedAt:        time.Unix(1700000000, 0).UTC(),
+		AdapterID:          native.PipAdapterID,
+		AdapterVersion:     native.PipAdapterVersion,
+		Product:            native.PipProduct,
+		State:              native.StateDetected,
+		CacheRoot:          cache,
+		CacheCanonicalRoot: cache,
+	}
+}
+
+func TestRunCleanupPlanZeroTargetsIsNoOp(t *testing.T) {
+	cache := t.TempDir()
+	state := t.TempDir()
+	t.Setenv("MACDIAG_STATE_DIR", state)
+	if err := os.MkdirAll(filepath.Join(cache, "wheels"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	stubPipPlanScan(t, detectedEmptyReport(cache))
+
+	var output bytes.Buffer
+	cmd := &cobra.Command{}
+	cmd.SetOut(&output)
+	cmd.SetContext(context.Background())
+	if err := runCleanupPlan(cmd, cleanFlags{Product: native.PipAdapterID}); err != nil {
+		t.Fatalf("empty inventory must be a no-op, got %v", err)
+	}
+	text := output.String()
+	if !strings.Contains(text, "Status: no_eligible_targets") {
+		t.Fatalf("missing no-op status: %s", text)
+	}
+	if strings.Contains(text, "Apply with:") {
+		t.Fatalf("zero targets must not print an Apply command: %s", text)
+	}
+	if _, err := os.Stat(filepath.Join(state, "plans")); !os.IsNotExist(err) {
+		t.Fatalf("zero-target plan must not be persisted: %v", err)
+	}
+}
+
+func TestRunCleanupPlanZeroTargetsJSON(t *testing.T) {
+	cache := t.TempDir()
+	state := t.TempDir()
+	t.Setenv("MACDIAG_STATE_DIR", state)
+	stubPipPlanScan(t, detectedEmptyReport(cache))
+
+	var output bytes.Buffer
+	cmd := &cobra.Command{}
+	cmd.SetOut(&output)
+	cmd.SetContext(context.Background())
+	if err := runCleanupPlan(cmd, cleanFlags{Product: native.PipAdapterID, JSON: true}); err != nil {
+		t.Fatalf("empty inventory must be a no-op, got %v", err)
+	}
+	text := output.String()
+	if !strings.Contains(text, `"status": "no_eligible_targets"`) {
+		t.Fatalf("missing status in %s", text)
+	}
+	if !strings.Contains(text, `"plan_saved": false`) {
+		t.Fatalf("missing plan_saved false in %s", text)
+	}
+}
+
+func TestRunCleanupPlanPartialDiscoveryIsError(t *testing.T) {
+	cache := t.TempDir()
+	report := detectedEmptyReport(cache)
+	report.State = native.StatePartial
+	report.Blockers = []string{"entry budget exceeded"}
+	stubPipPlanScan(t, report)
+
+	var output bytes.Buffer
+	cmd := &cobra.Command{}
+	cmd.SetOut(&output)
+	cmd.SetContext(context.Background())
+	if err := runCleanupPlan(cmd, cleanFlags{Product: native.PipAdapterID}); err == nil {
+		t.Fatalf("partial discovery must not be treated as an empty no-op")
+	}
+	if strings.Contains(output.String(), "no_eligible_targets") {
+		t.Fatalf("partial discovery must not report a no-op: %s", output.String())
+	}
+}
