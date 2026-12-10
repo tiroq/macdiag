@@ -196,11 +196,16 @@ Plan and apply a bounded Chrome generated-cache cleanup the same way:
 Only generated cache entry files (`<16 hex>_<stream>`) inside
 `~/Library/Caches/Google/Chrome/<profile>/Cache/Cache_Data` and
 `Code Cache/{js,wasm}` are eligible. Chrome must not be running: the executor
-fails closed while any Chrome process or helper exists and never quits or
-signals the browser. Cookies, passwords, history, bookmarks, IndexedDB, Local
-Storage, Service Workers, extensions, profiles, AI models, `GPUCache`,
-`Storage`, `image_cache`, cache index files and Application Support data are
-preserved.
+re-checks for any Chrome process or helper before removal and again at every
+batch boundary, stops the remaining work when one appears (or when the check
+cannot be made), and never quits or signals the browser. Cookies, passwords,
+history, bookmarks, IndexedDB, Local Storage, Service Workers, extensions,
+profiles, AI models, `GPUCache`, `Storage`, `image_cache`, cache index files and
+Application Support data are preserved. The Chromium cache index is left in
+place; it is rebuilt from the remaining entry files on the next browser start.
+Removal is batched, so per-target cost is constant instead of re-reading the
+cache leaf before every unlink: a full profile with ~110k eligible entries is a
+bounded run of tens of seconds rather than a quadratic one.
 
 Read-only disk usage analysis:
 

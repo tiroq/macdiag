@@ -40,6 +40,11 @@ const (
 	// roughly 110k entry files on a long-lived profile, so the bound is larger
 	// while staying a bound.
 	MaxChromeTargets = 150000
+	// ChromeBatchSize bounds how many Chrome targets between ancestor and
+	// marker revalidation passes. A 100k-entry leaf re-read once per 256
+	// unlinks stays linear; the cost of the residual window is bounded to 256
+	// removals after a directory stops being marker-free.
+	ChromeBatchSize = 256
 	// planByteCeiling is the largest plan document Load reads before deciding
 	// on the product-specific limit.
 	planByteCeiling = 64 << 20
@@ -77,6 +82,11 @@ type productPolicy struct {
 	ancestors   func(string) []string
 	activity    func(context.Context) (bool, error)
 	verifyRoot  func(context.Context, string) (bool, error)
+	// batchSize is the number of targets between ancestor and marker
+	// revalidation passes. Pip wheels live in tiny per-hash directories, so
+	// every unlink is revalidated; a Chrome cache leaf holds ~100k entries, so
+	// revalidating per target would re-read the whole leaf per unlink.
+	batchSize int
 }
 
 var pipPolicy = productPolicy{
@@ -89,6 +99,7 @@ var pipPolicy = productPolicy{
 	ancestors:     native.PathAncestors,
 	activity:      native.DetectPipActivity,
 	verifyRoot:    verifyPipRoot,
+	batchSize:     1,
 }
 
 var chromePolicy = productPolicy{
@@ -101,6 +112,7 @@ var chromePolicy = productPolicy{
 	ancestors:     native.PathAncestors,
 	activity:      native.DetectChromeActivity,
 	verifyRoot:    verifyChromeRoot,
+	batchSize:     ChromeBatchSize,
 }
 
 func policyFor(product string) (productPolicy, bool) {
@@ -449,7 +461,7 @@ func (p Plan) ValidateFormat() error {
 	if filepath.Clean(p.CacheCanonicalRoot) != filepath.Clean(p.CacheRoot) {
 		return fmt.Errorf("%w: cache root is not canonical", ErrPlanInvalid)
 	}
-	if len(p.Targets) > MaxTargets {
+	if len(p.Targets) > pol.maxTargets {
 		return fmt.Errorf("%w: %d targets", ErrPlanLimit, len(p.Targets))
 	}
 	if len(p.Targets) == 0 {

@@ -168,8 +168,6 @@ func printNoEligibleTargets(cmd *cobra.Command, f cleanFlags, report native.PipR
 
 // runCleanupApply loads a persisted plan and executes it after revalidation.
 var runCleanupApply = func(cmd *cobra.Command, f cleanFlags) error {
-	ctx, cancel := context.WithTimeout(cmd.Context(), 120*time.Second)
-	defer cancel()
 	store, err := plan.OpenStore()
 	if err != nil {
 		return err
@@ -178,6 +176,10 @@ var runCleanupApply = func(cmd *cobra.Command, f cleanFlags) error {
 	if err != nil {
 		return err
 	}
+	// The removal budget follows the plan size: a 100k-entry Chrome plan is
+	// legitimate and takes tens of seconds, so a flat timeout is not used.
+	ctx, cancel := context.WithTimeout(cmd.Context(), plan.ExecutionTimeout(len(p.Targets)))
+	defer cancel()
 	report, applyErr := plan.Apply(ctx, p, plan.Options{
 		Confirm: f.Confirm,
 		Input:   cmd.InOrStdin(),
@@ -195,6 +197,9 @@ func printApplyReport(cmd *cobra.Command, report plan.Report) {
 	fmt.Fprintf(out, "Started: %s; finished: %s\n", report.StartedAt.Format(time.RFC3339), report.FinishedAt.Format(time.RFC3339))
 	fmt.Fprintf(out, "Planned: %d; executed: %d; skipped: %d; failed: %d; partial: %t\n",
 		report.Planned, report.Executed, report.Skipped, report.Failed, report.Partial)
+	if report.StopReason != "" {
+		fmt.Fprintf(out, "Stopped: %s\n", report.StopReason)
+	}
 	for _, operation := range report.Operations {
 		fmt.Fprintf(out, "  %s %s", operation.Status, operation.RelativePath)
 		if operation.Reason != "" {

@@ -33,9 +33,10 @@ not a safety boundary, so the gate is enforced in code.
 | `macdiag clean --plan --json` | Machine-readable read-only discovery |
 | `macdiag clean --proposals` | Read-only native product proposals (Homebrew, non-executable) |
 | `macdiag clean --proposals --product pip` | Read-only pip wheel-cache proposals (non-executable) |
+| `macdiag clean --proposals --product chrome` | Read-only Chrome generated-cache proposals (non-executable) |
 | `macdiag clean --proposals --product homebrew` | Same as the default Homebrew proposals |
 | `macdiag clean --proposals --json` | Machine-readable read-only proposals |
-| `macdiag clean --plan --product pip` | Write an immutable, expiring pip wheel-cache plan; deletes nothing |
+| `macdiag clean --plan --product pip\|chrome` | Write an immutable, expiring cache plan; deletes nothing |
 | `macdiag clean --apply <plan-id> --confirm <plan-id>` | Revalidate and execute exactly that plan |
 | `macdiag clean --analyze` | Read-only disk usage report |
 | `macdiag clean --analyze --json` | Machine-readable read-only report |
@@ -46,12 +47,13 @@ not a safety boundary, so the gate is enforced in code.
 `clean --no-color` remains accepted for read-only output. `--json` requires
 `--analyze`, `--plan` or `--proposals` and is rejected with `--apply`. `--plan`,
 `--analyze`, `--proposals` and `--apply` are mutually exclusive. `--product`
-accepts only `pip` and `homebrew`; any other value is rejected. Unknown options
+accepts only `pip`, `chrome` and `homebrew`; any other value is rejected. Unknown options
 are rejected by the command parser.
 
 ## pip wheel-cache planning and execution (Phase 3.2)
 
-Planning and execution are pip-only. Homebrew remains read-only.
+Planning and execution cover pip wheel caches and Chrome generated caches.
+Homebrew remains read-only.
 
 `clean --proposals --product pip` detects Python interpreters with `python3 -m
 pip`, records each interpreter's `sys.prefix`, `sys.base_prefix`, site-packages
@@ -120,6 +122,43 @@ the final unlink race against a writer that controls the cache directory
 itself. The cache owner can already delete these files; macdiag adds no
 privilege. A plan's state directory is trusted as user-owned local state.
 
+## Chrome generated-cache planning and execution
+
+The Chrome path uses the same plan, confirmation and report contract with its
+own policy (schema 2, policy 1). Eligible targets are only `<16 hex>_<stream>`
+entry files directly inside `<profile>/Cache/Cache_Data`,
+`<profile>/Code Cache/js` and `<profile>/Code Cache/wasm` below
+`~/Library/Caches/Google/Chrome`. `index`, `index-dir`, `Storage`,
+`image_cache`, `GPUCache`, `No_Vary_Search`, profiles, AI models and
+`~/Library/Application Support/Google/Chrome` are never inventoried for
+removal.
+
+- Planning refuses while any Google Chrome process or helper is running, and a
+  failed process probe is `unknown` rather than assumed idle.
+- Applying repeats that check before preflight, again before the first
+  removal, and at every batch boundary once at least 250 ms of the run have
+  elapsed. A browser that appears, or a probe that fails, stops the run and
+  reports the remaining targets as skipped (`partial`). Chrome is never
+  signalled, quit or killed.
+- Removal is bounded: ancestor and transient-marker revalidation runs once per
+  batch of 256 targets and per directory instead of once per unlink, while each
+  target's identity and parent are still revalidated immediately before its own
+  removal. Per-target work is constant; the remaining superlinear term is one
+  directory read per batch, 256× less than per-unlink revalidation. The apply
+  budget is derived from the plan size, not a flat timeout.
+- Chromium's SimpleCache index is intentionally left in place. It records the
+  cache directory's modification time, so removing entry files makes it stale,
+  and the next browser start rebuilds it by enumerating the remaining entries.
+  A partially removed entry (only possible when a sibling stream is blocked)
+  is a cache miss whose leftover file is evicted later. Verified against the
+  Chromium sources and by cold-starting an isolated test profile.
+
+Residual limitation: a browser that starts between two activity probes can
+write cache files for up to 250 ms plus one batch before the run stops. Those
+writes happen in a cache whose index is stale by then, which the next start
+reconciles; no cache operation is atomic against a process that owns the
+directory.
+
 ## Rejected compatibility surface
 
 These flags now return an explicit error instead of mutating or being silently
@@ -174,7 +213,7 @@ contract, detection rules and inventory limits.
 
 ## Deferred behavior
 
-- adapters beyond pip for executable plans (Homebrew stays read-only)
+- adapters beyond pip and Chrome for executable plans (Homebrew stays read-only)
 - APFS snapshot and purgeable reconciliation
 - durable audit logging beyond the execution report
 - redacted export of plans and reports
@@ -188,6 +227,7 @@ contract, detection rules and inventory limits.
    plan-ID confirmation.
 3. **Executor**: consumes only authorized actions, enforces protected paths,
    revalidates identity before removal and reports partial failure honestly.
-   Implemented for individual pip wheel files.
+   Implemented for individual pip wheel files and Chrome generated cache entry
+   files.
 
 Legacy cleanup mutation remains unreachable.
