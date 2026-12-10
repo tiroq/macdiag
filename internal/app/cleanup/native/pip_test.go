@@ -208,7 +208,7 @@ func TestPipScanInventoriesNestedWheels(t *testing.T) {
 	}
 
 	// Every planned ancestor identity is recorded and matches the target parent.
-	dirs := map[string]PipDirectory{}
+	dirs := map[string]CacheDirectory{}
 	for _, dir := range report.Directories {
 		dirs[dir.RelativePath] = dir
 	}
@@ -467,8 +467,8 @@ func TestWheelPathGate(t *testing.T) {
 			t.Fatalf("expected invalid: %q", path)
 		}
 	}
-	if len(WheelAncestors("wheels/ac/d0/79/8e2e/demo.whl")) != 5 {
-		t.Fatalf("ancestors: %v", WheelAncestors("wheels/ac/d0/79/8e2e/demo.whl"))
+	if len(PathAncestors("wheels/ac/d0/79/8e2e/demo.whl")) != 5 {
+		t.Fatalf("ancestors: %v", PathAncestors("wheels/ac/d0/79/8e2e/demo.whl"))
 	}
 }
 

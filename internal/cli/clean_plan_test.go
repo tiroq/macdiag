@@ -101,3 +101,70 @@ func TestRunCleanupPlanPartialDiscoveryIsError(t *testing.T) {
 		t.Fatalf("partial discovery must not report a no-op: %s", output.String())
 	}
 }
+
+func stubChromePlanScan(t *testing.T, report native.ChromeReport) {
+	t.Helper()
+	previous := scanChromeForPlan
+	scanChromeForPlan = func(context.Context) native.ChromeReport { return report }
+	t.Cleanup(func() { scanChromeForPlan = previous })
+}
+
+func detectedChromeReport(home string) native.ChromeReport {
+	return native.ChromeReport{
+		SchemaVersion:  native.SchemaVersion,
+		GeneratedAt:    time.Unix(1700000000, 0).UTC(),
+		AdapterID:      native.ChromeAdapterID,
+		AdapterVersion: native.ChromeAdapterVersion,
+		Product:        native.ChromeProduct,
+		State:          native.StateDetected,
+		CanonicalRoot:  home,
+		CacheRoot:      home,
+	}
+}
+
+func TestRunCleanupPlanChromeZeroTargetsIsNoOp(t *testing.T) {
+	home := t.TempDir()
+	state := t.TempDir()
+	t.Setenv("MACDIAG_STATE_DIR", state)
+	stubChromePlanScan(t, detectedChromeReport(home))
+
+	var output bytes.Buffer
+	cmd := &cobra.Command{}
+	cmd.SetOut(&output)
+	cmd.SetContext(context.Background())
+	if err := runCleanupPlan(cmd, cleanFlags{Product: native.ChromeAdapterID}); err != nil {
+		t.Fatalf("empty chrome inventory must be a no-op, got %v", err)
+	}
+	text := output.String()
+	if !strings.Contains(text, "Status: no_eligible_targets") {
+		t.Fatalf("missing no-op status: %s", text)
+	}
+	if strings.Contains(text, "Apply with:") {
+		t.Fatalf("zero targets must not print an Apply command: %s", text)
+	}
+	if _, err := os.Stat(filepath.Join(state, "plans")); !os.IsNotExist(err) {
+		t.Fatalf("zero-target chrome plan must not be persisted: %v", err)
+	}
+}
+
+func TestRunCleanupPlanChromeActiveBrowserIsRejected(t *testing.T) {
+	home := t.TempDir()
+	state := t.TempDir()
+	t.Setenv("MACDIAG_STATE_DIR", state)
+	report := detectedChromeReport(home)
+	report.BrowserActive = true
+	report.Blockers = []string{"Google Chrome is running"}
+	stubChromePlanScan(t, report)
+
+	cmd := &cobra.Command{}
+	cmd.SetOut(&outputBuffer{})
+	cmd.SetContext(context.Background())
+	if err := runCleanupPlan(cmd, cleanFlags{Product: native.ChromeAdapterID}); err == nil {
+		t.Fatal("planning while Chrome runs must be rejected")
+	}
+	if _, err := os.Stat(filepath.Join(state, "plans")); !os.IsNotExist(err) {
+		t.Fatalf("rejected chrome plan must not be persisted: %v", err)
+	}
+}
+
+type outputBuffer struct{ bytes.Buffer }

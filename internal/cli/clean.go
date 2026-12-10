@@ -65,10 +65,10 @@ var (
 
 var cleanCmd = &cobra.Command{
 	Use:   "clean",
-	Short: "Inspect storage and apply reviewed pip wheel-cache plans",
+	Short: "Inspect storage and apply reviewed cache cleanup plans",
 	Long: `Inspect storage without deleting anything, or generate and apply a bounded,
-explicitly confirmed pip wheel-cache cleanup plan. Legacy cleanup mutation stays
-disabled. Levels, component selectors, --yes and --dry-run return an explicit
+explicitly confirmed pip wheel-cache or Chrome generated-cache cleanup plan.
+Legacy cleanup mutation stays disabled. Levels, component selectors, --yes and --dry-run return an explicit
 error instead of deleting or silently ignoring flags.`,
 	RunE: func(cmd *cobra.Command, _ []string) error {
 		f := cleanFlags{
@@ -140,9 +140,9 @@ func validateCleanFlags(f cleanFlags) error {
 	}
 
 	switch f.Product {
-	case "", "pip", "homebrew":
+	case "", "pip", "chrome", "homebrew":
 	default:
-		return fmt.Errorf("unsupported cleanup product %q: supported products are pip and homebrew", f.Product)
+		return fmt.Errorf("unsupported cleanup product %q: supported products are pip, chrome and homebrew", f.Product)
 	}
 	if f.Apply != "" && f.Product != "" {
 		return fmt.Errorf("--product cannot override --apply; the plan carries its product")
@@ -213,7 +213,7 @@ func init() {
 	cleanCmd.Flags().BoolVar(&cleanDryRun, "dry-run", false, "Rejected: legacy cleanup is disabled")
 	cleanCmd.Flags().BoolVar(&cleanYes, "yes", false, "Rejected: use --apply and --confirm")
 	cleanCmd.Flags().BoolVar(&cleanNoColor, "no-color", false, "Disable colored output")
-	cleanCmd.Flags().StringVar(&cleanProduct, "product", "", "Cleanup product: pip or homebrew (proposals/plan)")
+	cleanCmd.Flags().StringVar(&cleanProduct, "product", "", "Cleanup product: pip, chrome or homebrew (proposals/plan)")
 	cleanCmd.Flags().StringVar(&cleanApply, "apply", "", "Apply a saved plan by exact plan ID")
 	cleanCmd.Flags().StringVar(&cleanConfirm, "confirm", "", "Exact plan ID confirmation for non-interactive --apply")
 }

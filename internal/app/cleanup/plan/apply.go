@@ -84,12 +84,6 @@ func Apply(ctx context.Context, p Plan, opts Options) (Report, error) {
 	if opts.now != nil {
 		now = opts.now
 	}
-	if opts.activity == nil {
-		opts.activity = native.DetectPipActivity
-	}
-	if opts.verifyRoot == nil {
-		opts.verifyRoot = verifyPipRoot
-	}
 	if opts.remove == nil {
 		opts.remove = func(root *os.Root, name string) error { return root.Remove(name) }
 	}
@@ -116,6 +110,16 @@ func Apply(ctx context.Context, p Plan, opts Options) (Report, error) {
 	if err := p.ValidateFormat(); err != nil {
 		return reject(err.Error())
 	}
+	pol, ok := policyFor(p.Product)
+	if !ok {
+		return reject("product has no execution policy: " + p.Product)
+	}
+	if opts.activity == nil {
+		opts.activity = pol.activity
+	}
+	if opts.verifyRoot == nil {
+		opts.verifyRoot = pol.verifyRoot
+	}
 	if err := p.ValidateWindow(now()); err != nil {
 		return reject(err.Error())
 	}
@@ -129,12 +133,12 @@ func Apply(ctx context.Context, p Plan, opts Options) (Report, error) {
 	if active, err := opts.activity(ctx); err != nil {
 		return reject("concurrent package activity cannot be disproven: " + err.Error())
 	} else if active {
-		return reject("concurrent pip activity detected")
+		return reject("concurrent " + p.Product + " activity detected")
 	}
 	if ok, err := opts.verifyRoot(ctx, p.CacheCanonicalRoot); err != nil {
 		return reject("cache root verification failed: " + err.Error())
 	} else if !ok {
-		return reject("cache root is no longer a configured pip cache root")
+		return reject("cache root is no longer a verified " + p.Product + " cache root")
 	}
 
 	canonical, err := native.VerifiedDirectoryRoot(p.CacheCanonicalRoot)
@@ -183,19 +187,19 @@ func Apply(ctx context.Context, p Plan, opts Options) (Report, error) {
 	}
 	checked := make(map[string]struct{})
 	for _, target := range p.Targets {
-		for _, ancestor := range native.WheelAncestors(target.RelativePath) {
+		for _, ancestor := range pol.ancestors(target.RelativePath) {
 			if _, done := checked[ancestor]; done {
 				continue
 			}
 			checked[ancestor] = struct{}{}
-			if err := verifyDirectory(root, ancestor, directories); err != nil {
+			if err := verifyDirectory(root, ancestor, directories, pol); err != nil {
 				return reject(fmt.Sprintf("%s: %v", ancestor, err))
 			}
 			if err := scanMarkers(root, ancestor); err != nil {
 				return reject(err.Error())
 			}
 		}
-		if err := verifyTarget(root, target, directories); err != nil {
+		if err := verifyTarget(root, target, directories, pol); err != nil {
 			return reject(fmt.Sprintf("%s: %v", target.RelativePath, err))
 		}
 	}
@@ -204,7 +208,7 @@ func Apply(ctx context.Context, p Plan, opts Options) (Report, error) {
 	if active, err := opts.activity(ctx); err != nil {
 		return reject("concurrent package activity cannot be disproven: " + err.Error())
 	} else if active {
-		return reject("concurrent pip activity detected before removal")
+		return reject("concurrent " + p.Product + " activity detected before removal")
 	}
 
 	for _, target := range p.Targets {
@@ -220,8 +224,8 @@ func Apply(ctx context.Context, p Plan, opts Options) (Report, error) {
 		// marker or replaced directory appearing after preflight blocks the
 		// remaining target.
 		blockedReason := ""
-		for _, ancestor := range native.WheelAncestors(target.RelativePath) {
-			if err := verifyDirectory(root, ancestor, directories); err != nil {
+		for _, ancestor := range pol.ancestors(target.RelativePath) {
+			if err := verifyDirectory(root, ancestor, directories, pol); err != nil {
 				blockedReason = "ancestor changed after preflight: " + err.Error()
 				break
 			}
@@ -237,7 +241,7 @@ func Apply(ctx context.Context, p Plan, opts Options) (Report, error) {
 			report.Operations = append(report.Operations, operation)
 			continue
 		}
-		if err := verifyTarget(root, target, directories); err != nil {
+		if err := verifyTarget(root, target, directories, pol); err != nil {
 			operation.Status = "skipped"
 			operation.Reason = "identity changed after preflight: " + err.Error()
 			report.Skipped++
@@ -328,9 +332,9 @@ func isTerminalReader(in io.Reader) bool {
 
 // verifyDirectory revalidates one planned ancestor inside the pinned cache
 // root: a real directory, never a symlink, with unchanged device and inode.
-func verifyDirectory(root *os.Root, relative string, directories map[string]Directory) error {
-	if !native.IsWheelDirectoryPath(relative) {
-		return fmt.Errorf("not a wheel-cache directory path")
+func verifyDirectory(root *os.Root, relative string, directories map[string]Directory, pol productPolicy) error {
+	if !pol.validDir(relative) {
+		return fmt.Errorf("not a verified cache directory path")
 	}
 	want, ok := directories[relative]
 	if !ok {
@@ -356,11 +360,11 @@ func verifyDirectory(root *os.Root, relative string, directories map[string]Dire
 	return nil
 }
 
-func verifyTarget(root *os.Root, target Target, directories map[string]Directory) error {
-	if !validTargetPath(target.RelativePath) {
-		return fmt.Errorf("not a wheel-cache relative path")
+func verifyTarget(root *os.Root, target Target, directories map[string]Directory, pol productPolicy) error {
+	if !pol.validTarget(target.RelativePath) {
+		return fmt.Errorf("not a verified cache entry path")
 	}
-	ancestors := native.WheelAncestors(target.RelativePath)
+	ancestors := pol.ancestors(target.RelativePath)
 	parentRel := ancestors[len(ancestors)-1]
 	want, ok := directories[parentRel]
 	if !ok {
@@ -449,6 +453,14 @@ func verifyPipRoot(ctx context.Context, canonical string) (bool, error) {
 		}
 	}
 	return false, nil
+}
+
+func verifyChromeRoot(ctx context.Context, canonical string) (bool, error) {
+	root, err := native.VerifiedChromeCacheRoot(ctx)
+	if err != nil {
+		return false, err
+	}
+	return root == canonical, nil
 }
 
 func maxInt64(value int64) int64 {

@@ -88,7 +88,7 @@ func reportFor(t *testing.T, cache string, paths ...string) native.PipReport {
 			t.Fatal(err)
 		}
 		relative = filepath.ToSlash(relative)
-		for _, ancestor := range native.WheelAncestors(relative) {
+		for _, ancestor := range native.PathAncestors(relative) {
 			if _, done := directories[ancestor]; done {
 				continue
 			}
@@ -101,7 +101,7 @@ func reportFor(t *testing.T, cache string, paths ...string) native.PipReport {
 			if !ok {
 				t.Fatal("directory metadata unavailable")
 			}
-			report.Directories = append(report.Directories, native.PipDirectory{
+			report.Directories = append(report.Directories, native.CacheDirectory{
 				Path: filepath.Join(cache, filepath.FromSlash(ancestor)), RelativePath: ancestor,
 				Device: uint64(dirStat.Dev), Inode: uint64(dirStat.Ino),
 			})
@@ -122,7 +122,7 @@ func reportFor(t *testing.T, cache string, paths ...string) native.PipReport {
 		if !ok {
 			t.Fatal("parent metadata unavailable")
 		}
-		report.Targets = append(report.Targets, native.PipTarget{
+		report.Targets = append(report.Targets, native.CacheTarget{
 			Path:            path,
 			RelativePath:    relative,
 			FileType:        "regular",

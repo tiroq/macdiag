@@ -187,3 +187,45 @@ links, unknown objects, active downloads, unsupported versions, command failure
 and timeout, partial inventory, protected Cellar roots, unsafe cache roots,
 stable path-free IDs, and a before/after metadata snapshot proving discovery
 performs zero mutation.
+## Chrome generated-cache adapter
+
+`native.ChromeAdapter` inventories the generated HTTP and code caches of a
+Google Chrome installation on macOS. It is read-only: it never removes, moves,
+truncates or writes an object and never quits or signals Chrome.
+
+Supported root: `<home>/Library/Caches/Google/Chrome` only. The root must be a
+real directory with a real-directory ancestry; a symlinked, missing or
+unreadable root is `ambiguous`, `missing` or `unknown`, never partially
+inventoried. Protected data is `~/Library/Application Support/Google/Chrome`,
+`~/Library/Keychains` and the home directory; the verified root may contain
+none of them.
+
+Each profile directory directly below the root is inventoried one level deep,
+without following symlinks or crossing a device boundary. Only:
+
+- `<profile>/Cache/Cache_Data/<16 hex>_<stream>`
+- `<profile>/Code Cache/js/<16 hex>_<stream>`
+- `<profile>/Code Cache/wasm/<16 hex>_<stream>`
+
+is eligible, where `<stream>` is a numeric stream index or the sparse-data
+suffix `s`. Cache index and metadata files (`index`, `index-dir`,
+`the-real-index`), `No_Vary_Search`, `Storage`, `image_cache`, `GPUCache` and
+every other file or directory are reported as preserved or unknown. Directories
+are never recursively deleted, and no profile is inventoried when it has none
+of the supported cache directories.
+
+A multiply-linked or dataless entry, a symlink, a non-regular entry, an
+unexpected directory layout, an unreadable directory or entry budget exhaustion
+makes the scan `partial`; planning refuses `partial` and `unknown` reports.
+
+Browser activity is detected from `/bin/ps` by matching the Chrome bundle path
+or its `Contents/MacOS/Google Chrome` executable. Any running browser process
+or helper blocks planning and execution; a failed process probe is `unknown`,
+so inactivity is never assumed. Chrome is never force-quit.
+
+Plans reuse the shared immutable contract: schema 2 records exact identity
+(device, inode, size, link count, modification time, parent identity) for every
+entry and every ancestor directory, and the executor revalidates all of it
+immediately before each unlink. The Chrome policy version (`1`) adds the
+verified-root requirement and the browser-inactivity precondition. The plan is
+bounded at 150,000 targets and 64 MiB.
