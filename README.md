@@ -179,8 +179,11 @@ plan; applying requires revalidation and the exact plan ID:
 ./bin/macdiag clean --apply plan-0123456789abcdef --confirm plan-0123456789abcdef
 ```
 
-Only `<pip cache>/wheels/<hash>/<file>.whl` files from the plan are removed.
-HTTP cache, environments, installed packages and configuration are preserved.
+Only `<pip cache>/wheels/<h[:2]>/<h[2:4]>/<h[4:6]>/<h[6:]>/*.whl` files that
+installed pip itself lists are removed. HTTP cache, `origin.json`,
+environments, installed packages and configuration are preserved. An empty
+verified inventory is a `no_eligible_targets` no-op: no plan is saved and no
+Apply command is printed.
 
 Read-only disk usage analysis:
 

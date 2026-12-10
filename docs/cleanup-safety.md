@@ -55,21 +55,36 @@ Planning and execution are pip-only. Homebrew remains read-only.
 
 `clean --proposals --product pip` detects Python interpreters with `python3 -m
 pip`, records each interpreter's `sys.prefix`, `sys.base_prefix`, site-packages
-and `pip cache dir`, and inventories only `<cache>/wheels/<hash>/*.whl`. The
-`http-v2` HTTP cache is recorded as preserved and never inventoried. Cache roots
-inside Python prefixes, virtualenvs, Conda environments, Homebrew data or
-protected home directories are rejected, as are symlinked roots, symlink
-ancestry, multiple distinct cache roots, unreadable inventory and active
-transient markers. Multiply-linked wheels are blocked rather than counted.
+and `pip cache dir`, and asks each installed pip for its own inventory with
+`pip cache info` and `pip cache list --format=abspath`. Interpreters sharing a
+cache root are reconciled into one deduplicated set; a native inventory that is
+unsupported, unparsable or outside the verified layout makes the scan `unknown`
+instead of guessing. The adapter then walks only `<cache>/wheels` with a bounded
+metadata traversal for pip's nested layout
+`<cache>/wheels/<h[:2]>/<h[2:4]>/<h[4:6]>/<h[6:]>/*.whl`. A wheel-shaped file
+is a candidate only when pip's own inventory named that exact path. The
+`http-v2` HTTP cache, `origin.json`, non-wheel files and unknown directories are
+recorded as preserved and never inventoried as removable. Cache roots inside
+Python prefixes, virtualenvs, Conda environments, Homebrew data or protected
+home directories are rejected, as are symlinked roots, symlink ancestry,
+multiple distinct cache roots, unreadable inventory and active transient
+markers. Symlinks are never traversed; multiply-linked wheels are blocked rather
+than counted.
 
 `clean --plan --product pip` refuses partial, ambiguous or unsafe scans and
 writes an owner-only plan under `~/Library/Application Support/macdiag/plans`
-(or `$MACDIAG_STATE_DIR/plans`). A plan contains schema and policy versions,
-creation and expiration times, the canonical pip cache root and its
-device/inode, exact target identities (device, inode, parent device/inode, size,
-link count, modification time), verified preconditions, blocked operations, a
+(or `$MACDIAG_STATE_DIR/plans`), schema 2 / policy 2. A plan contains schema and
+policy versions, creation and expiration times, the canonical pip cache root and
+its device/inode, exact target identities (device, inode, parent device/inode,
+size, link count, modification time), every verified ancestor directory
+(relative path, device, inode), verified preconditions, blocked operations, a
 conditional `0..observed_st_blocks*512` estimate, and a SHA-256 integrity digest.
-The plan ID is derived from that digest. Planning performs no deletion.
+The plan ID is derived from that digest. Planning performs no deletion. Older
+schema or policy plans are rejected at load.
+
+A verified inventory with zero removable wheels is a `no_eligible_targets`
+no-op: no plan is saved and no Apply command is printed. Partial, ambiguous or
+unsupported discovery is an error, never an empty plan.
 
 `clean --apply <plan-id> --confirm <plan-id>` rejects the whole operation unless
 all of these hold:
@@ -78,17 +93,21 @@ all of these hold:
   matching ID and integrity digest, inside its validity window;
 - confirmation equals the exact plan ID (interactive users must type it);
 - no pip process is detectable and no `.lock`, `.tmp`, `.part` or `.incomplete`
-  marker exists under `wheels`;
+  marker exists under `wheels` or on any nested hash directory of a target;
 - the cache root is still a configured pip cache root, canonical, with unchanged
   device and inode;
+- every ancestor directory is still a real directory, not a symlink, with its
+  planned device and inode; a replaced or symlinked ancestor rejects the plan;
 - every target still has the planned regular-file identity, a single link and
-  the expected parent directory identity.
+  the expected parent directory identity; hardlinks, symlinks and replaced
+  directories are rejected.
 
-Removal uses `os.Root`-scoped `Remove` on individual `wheels/<hash>/*.whl`
-paths only. There is no shell, no recursive directory deletion, no `pip cache
-purge`, and blocked or unplanned files are never touched. A failure after
-preflight produces a partial report; failed targets remain on disk. The plan is
-renamed to `*.executed` so it cannot be replayed.
+Removal uses `os.Root`-scoped `Remove` on individual nested
+`wheels/<h[:2]>/.../<file>.whl` paths only. There is no shell, no recursive
+directory deletion, no `pip cache purge`, and blocked or unplanned files are
+never touched. A failure after preflight produces a partial report; failed
+targets remain on disk. The plan is renamed to `*.executed` so it cannot be
+replayed.
 
 The report records planned, executed, skipped and failed operations, observed
 allocation, available filesystem bytes before and after, and the actual signed
