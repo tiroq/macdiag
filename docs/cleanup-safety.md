@@ -204,17 +204,6 @@ user-data and extension directories is not run automatically by the test suite
 because it requires an interactive GUI session; the unit and integration suites
 use disposable fixtures and a real `.app` bundle only for identity metadata.
 
-## Compact reporting and durable execution reports
-
-Proposal, plan and execution output is compact by default: long path lists are
-bounded to a sample and the summary reports counts and totals. `--verbose`
-prints every path. `--json` prints exactly one machine-readable document, so an
-apply never mixes a prompt or prose into JSON stdout; non-interactive
-confirmation must use `--confirm`. Every apply attempt, including a rejected
-one, writes a complete, owner-only JSON report to a new file under
-`~/Library/Application Support/macdiag/reports` (relocatable with
-`$MACDIAG_STATE_DIR`) and reports the path. Existing reports are never
-overwritten.
 ## Homebrew downloaded-cache planning and execution (Phase 3.5)
 
 Homebrew uses the same plan, confirmation and report contract with its own
@@ -281,6 +270,7 @@ callers that supply `Options.VerifiedCacheRoots`, but apply re-verifies the root
 by rediscovering installations with default options, so only the recognized
 standard cache locations are executable and CLI plans always use them. The
 cache owner can already delete these files, so macdiag adds no privilege.
+
 ## Compact reporting and durable execution reports
 
 Proposal, plan and execution output is compact by default: long path lists are
