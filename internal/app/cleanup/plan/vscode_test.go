@@ -342,6 +342,15 @@ func TestVSCodeBuildRejectsPathsOutsideCacheShapes(t *testing.T) {
 		"CachedData/" + strings.Repeat("a", 40) + "/chrome/js/../../../../etc/passwd",
 		"CachedData/" + strings.Repeat("a", 40) + "/chrome/js/index",
 		"Backups/untitled",
+		"CachedExtensionVSIXs/ms-python.python-2026.14.0-darwin-arm64.sigzip",
+		"CachedExtensionVSIXs/ms-python.python-2026.14.0-darwin-arm64.SIGZIP",
+		"CachedExtensionVSIXs/ms-python.python-2026.14.0-darwin-arm64.tmp",
+		"CachedExtensionVSIXs/ms-python.python-2026.14.0-darwin-arm64.lock",
+		"CachedExtensionVSIXs/golang.go-0.58.0.sigzip",
+		"CachedExtensionVSIXs/golang.go-0.58.0.tmp",
+		"CachedExtensionVSIXs/golang.go-0.58.0.incomplete",
+		"CachedExtensionVSIXs/.trash/old.vsix",
+		"CachedExtensionVSIXs/.download",
 	} {
 		report := native.VSCodeReport{
 			SchemaVersion:  native.SchemaVersion,
@@ -353,14 +362,21 @@ func TestVSCodeBuildRejectsPathsOutsideCacheShapes(t *testing.T) {
 			CanonicalRoot:  cache,
 			CacheDevice:    1,
 			CacheInode:     2,
-			Directories:    []native.CacheDirectory{{RelativePath: "CachedData", Device: 1, Inode: 10}},
+			Directories: []native.CacheDirectory{
+				{RelativePath: "CachedData", Device: 1, Inode: 10},
+				{RelativePath: "CachedExtensionVSIXs", Device: 1, Inode: 11},
+			},
 			Targets: []native.CacheTarget{{
 				RelativePath: relative, FileType: "regular", Device: 1, Inode: 3,
 				ParentDevice: 1, ParentInode: 10, LinkCount: 1, Size: 1, Allocated: 512,
 			}},
 		}
-		if _, err := BuildVSCode(time.Now(), report, time.Hour); err == nil {
+		_, err := BuildVSCode(time.Now(), report, time.Hour)
+		if err == nil {
 			t.Fatalf("unsafe path accepted: %s", relative)
+		}
+		if !errors.Is(err, ErrPlanInvalid) || !strings.Contains(err.Error(), "outside the vscode cache shape") {
+			t.Fatalf("unsafe path %q was not rejected by the shared shape gate: %v", relative, err)
 		}
 	}
 }

@@ -158,6 +158,31 @@ func TestChromeScanInventoriesOnlyGeneratedCacheEntries(t *testing.T) {
 	}
 }
 
+func TestChromeScanSkipsProfilesTheExecutorCannotPlan(t *testing.T) {
+	f := newChromeFixture(t)
+	hidden := filepath.Join(f.root, ".hidden", "Cache", "Cache_Data")
+	if err := os.MkdirAll(hidden, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(hidden, "0123456789abcdef_0"), make([]byte, 512), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	report := NewChromeAdapter(f.options()).Scan(context.Background())
+	if report.State != StateDetected {
+		t.Fatalf("state = %s blockers=%v", report.State, report.Blockers)
+	}
+	for _, target := range report.Targets {
+		if strings.HasPrefix(target.RelativePath, ".hidden/") {
+			t.Fatalf("hidden profile target cannot be planned: %q", target.RelativePath)
+		}
+	}
+	for _, profile := range report.Profiles {
+		if profile.Name == ".hidden" {
+			t.Fatalf("hidden profile inventoried: %+v", profile)
+		}
+	}
+}
+
 func TestChromeScanRequiresBrowserInactivity(t *testing.T) {
 	f := newChromeFixture(t)
 	opts := f.options()
