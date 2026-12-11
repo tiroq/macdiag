@@ -48,14 +48,29 @@ func vscodeCacheRoot(home string) string {
 	return filepath.Join(home, filepath.FromSlash(vscodeUserDataSuffix))
 }
 
+// vscodeReservedCacheName names preserved cache children: in-flight and
+// temporary downloads, upstream signature archives, locks and trash. The VSIX
+// name pattern would otherwise accept a platform-suffixed ".sigzip" archive.
+func vscodeReservedCacheName(name string) bool {
+	lower := strings.ToLower(name)
+	return name == "" || strings.HasPrefix(name, ".") ||
+		strings.HasSuffix(lower, ".sigzip") ||
+		strings.HasSuffix(lower, ".tmp") ||
+		strings.HasSuffix(lower, ".part") ||
+		strings.HasSuffix(lower, ".lock") ||
+		strings.HasSuffix(lower, ".incomplete")
+}
+
 // IsVSCodeCacheEntryPath accepts exactly
 // CachedData/<40 hex>/chrome/(js|wasm)/<16 hex>_<stream> and
-// CachedExtensionVSIXs/<extension key>.
+// CachedExtensionVSIXs/<extension key>, and rejects reserved names. Discovery,
+// planning and execution all use this one predicate.
 func IsVSCodeCacheEntryPath(relative string) bool {
 	parts := strings.Split(relative, "/")
 	if len(parts) == 2 {
-		return parts[0] == VSCodeVSIXCacheName && vscodeVSIXPattern.MatchString(parts[1]) &&
-			!strings.HasPrefix(parts[1], ".")
+		return parts[0] == VSCodeVSIXCacheName &&
+			!vscodeReservedCacheName(parts[1]) &&
+			vscodeVSIXPattern.MatchString(parts[1])
 	}
 	if len(parts) != 5 {
 		return false
@@ -64,6 +79,7 @@ func IsVSCodeCacheEntryPath(relative string) bool {
 		vscodeCommitPattern.MatchString(parts[1]) &&
 		parts[2] == "chrome" &&
 		(parts[3] == "js" || parts[3] == "wasm") &&
+		!vscodeReservedCacheName(parts[4]) &&
 		chromeCacheEntryPattern.MatchString(parts[4])
 }
 
@@ -724,7 +740,7 @@ func (a *VSCodeAdapter) classifyDataEntry(canonical string, leafStat *syscall.St
 		recordUnknown(abs, rel, "not_regular", "only regular cache entry files are removal candidates")
 		return nil
 	}
-	if !chromeCacheEntryPattern.MatchString(name) {
+	if !IsVSCodeCacheEntryPath(rel) {
 		recordUnknown(abs, rel, "metadata", "cache index or metadata file preserved")
 		return nil
 	}
@@ -876,8 +892,8 @@ func (a *VSCodeAdapter) scanVSIXCache(ctx context.Context, canonical string, dev
 			recordUnknown(abs, rel, "metadata", "cached signature archive preserved")
 			continue
 		}
-		if !vscodeVSIXPattern.MatchString(name) {
-			recordUnknown(abs, rel, "metadata", "not an upstream cached-extension VSIX name")
+		if !IsVSCodeCacheEntryPath(rel) {
+			recordUnknown(abs, rel, "metadata", "not an eligible cached-extension VSIX name")
 			continue
 		}
 		allocated, ok := allocatedBytes(stat.Blocks)

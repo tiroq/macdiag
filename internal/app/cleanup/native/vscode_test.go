@@ -78,6 +78,34 @@ func (f *vscodeCacheFixture) scan(t *testing.T, opts VSCodeOptions) VSCodeReport
 	return NewVSCodeAdapter(opts).Scan(context.Background())
 }
 
+func TestVSCodeCacheEntryPathRejectsReservedNames(t *testing.T) {
+	commit := strings.Repeat("a", 40)
+	cases := []struct {
+		relative string
+		eligible bool
+	}{
+		{"CachedExtensionVSIXs/golang.go-0.58.0", true},
+		{"CachedExtensionVSIXs/ms-python.python-2026.14.0-darwin-arm64", true},
+		{"CachedExtensionVSIXs/ms-python.python-2026.14.0-darwin-arm64.sigzip", false},
+		{"CachedExtensionVSIXs/ms-python.python-2026.14.0-darwin-arm64.SIGZIP", false},
+		{"CachedExtensionVSIXs/ms-python.python-2026.14.0-darwin-arm64.tmp", false},
+		{"CachedExtensionVSIXs/ms-python.python-2026.14.0-darwin-arm64.part", false},
+		{"CachedExtensionVSIXs/ms-python.python-2026.14.0-darwin-arm64.lock", false},
+		{"CachedExtensionVSIXs/ms-python.python-2026.14.0-darwin-arm64.incomplete", false},
+		{"CachedExtensionVSIXs/golang.go-0.58.0.sigzip", false},
+		{"CachedExtensionVSIXs/.in-flight", false},
+		{"CachedExtensionVSIXs/.trash/old.vsix", false},
+		{"CachedData/" + commit + "/chrome/js/0000000000000001_0", true},
+		{"CachedData/" + commit + "/chrome/js/index", false},
+		{"CachedData/" + commit + "/chrome/js/0000000000000001_0.sigzip", false},
+	}
+	for _, tc := range cases {
+		if got := IsVSCodeCacheEntryPath(tc.relative); got != tc.eligible {
+			t.Errorf("IsVSCodeCacheEntryPath(%q) = %t, want %t", tc.relative, got, tc.eligible)
+		}
+	}
+}
+
 func TestVSCodeScanInventoriesOnlyGeneratedCaches(t *testing.T) {
 	f := newVSCodeCacheFixture(t)
 	js := filepath.Join(f.userData, VSCodeDataCacheName, f.commit, "chrome", "js")
@@ -118,6 +146,11 @@ func TestVSCodeScanInventoriesOnlyGeneratedCaches(t *testing.T) {
 		t.Fatalf("targets = %d: %+v", len(report.Targets), targetPaths(report.Targets))
 	}
 	paths := targetPaths(report.Targets)
+	for _, target := range report.Targets {
+		if !IsVSCodeCacheEntryPath(target.RelativePath) {
+			t.Fatalf("target %q fails the shared path gate", target.RelativePath)
+		}
+	}
 	if !paths["CachedData/"+f.commit+"/chrome/js/0000000000000001_0"] ||
 		!paths["CachedData/"+f.commit+"/chrome/wasm/0000000000000003_0"] ||
 		!paths["CachedExtensionVSIXs/golang.go-0.58.0"] {

@@ -311,3 +311,58 @@ per-target re-scan measured 0.79 ms per entry at 500 entries, 2.18 ms at 2,000
 and 3.20 ms at 4,000, and grows with directory size. The apply budget is derived
 from the plan size (`ExecutionTimeout`: one minute plus one millisecond per
 target, capped at ten minutes), not a flat value.
+
+## VS Code generated-cache adapter
+
+`native.VSCodeAdapter` inventories the generated code caches and cached
+extension VSIX downloads of Microsoft Visual Studio Code 1.150.0 on macOS. It
+is read-only: it never removes, moves, truncates or writes a target and never
+signals the editor.
+
+Supported root: `<home>/Library/Application Support/Code` only, and only after
+the app bundle is verified as `Code` with bundle identifier
+`com.microsoft.VSCode`. A symlinked or non-canonical user-data root, an
+unreadable root or an unresolved protected root rejects the boundary. Cursor,
+Windsurf, VSCodium and Insiders are never detected as VS Code.
+
+Eligible paths are one shared classification used by discovery, planning and
+execution:
+
+- `CachedData/<40 hex commit>/chrome/js/<16 hex>_<stream>`
+- `CachedData/<40 hex commit>/chrome/wasm/<16 hex>_<stream>`
+- `CachedExtensionVSIXs/<publisher>.<name>-<version>[-<platform>]`
+
+`IsVSCodeCacheEntryPath` rejects names that are reserved or preserved before the
+VSIX pattern is applied: `.sigzip` signature archives (a platform-suffixed
+signature name otherwise matches the VSIX shape), dot-prefixed in-flight
+downloads, `.tmp`, `.part`, `.lock`, `.incomplete`, `.trash`, cache indexes and
+anything outside those shapes. The inventory walk only reaches the commit cache
+directory chain and the VSIX cache directory; it never descends into other
+user-data directories, never follows a symlink and never crosses a device
+boundary.
+
+Entry-level anomalies (symlink, multiply-linked, dataless, non-regular,
+unexpected name) are blocked and reported; the rest stays plannable. The scan is
+`partial` when the layout or the inventory itself is unreliable. A failed
+process probe is `unknown`, never idle. A running editor is reported and
+planning refuses.
+
+Plans use schema 2 and policy 1 and are bounded at 150,000 targets. The
+executor revalidates installation identity, the user-data boundary, every
+ancestor and every target identity before removal, and re-probes editor
+activity before preflight, before the first removal, and at each batch boundary
+once at least 250 ms of the run have elapsed. A running editor stops the run;
+remaining targets are reported as skipped.
+
+Preserved, never inventoried as removable: `User` settings, keybindings,
+snippets, profiles, workspace and global storage, installed extensions and
+extension configuration/credentials, local history, backups and open-editor
+recovery state, AI models, updater and ShipIt caches, `.trash`, cache index
+files and project files.
+
+The public `IsVSCodeCacheEntryPath`/`IsVSCodeCacheDirectoryPath` predicates are
+the only path gates. The native test suite asserts that discovery never emits a
+target the planner rejects, and plan tests include forged `.sigzip`, `.tmp`,
+`.trash` and dot-prefixed targets. A live cold-restart test with disposable
+user-data and extension directories requires an interactive GUI session and is
+therefore not part of the automated suite.

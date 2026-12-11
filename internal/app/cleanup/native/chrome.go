@@ -443,6 +443,10 @@ func (a *ChromeAdapter) scanProfiles(ctx context.Context, canonical string, devi
 			markPartial("dataless profile directory: " + name)
 			continue
 		}
+		if !validChromeProfileName(name) {
+			recordUnknown(abs, name, "layout", "profile name is not a supported cache profile")
+			continue
+		}
 		profile := ChromeProfile{Name: name, Path: abs, State: StateDetected, CacheDirectories: []string{}}
 		recordDir(name, stat)
 		profile.PreservedEntries = preservedProfileEntries(abs)
@@ -564,7 +568,7 @@ func (a *ChromeAdapter) classifyEntry(scan *chromeScan, profile *ChromeProfile, 
 		scan.unknown = append(scan.unknown, UnknownObject{Path: abs, RelativePath: rel, Kind: "not_regular", Reason: "only regular cache entry files are removal candidates"})
 		return nil
 	}
-	if !chromeCacheEntryPattern.MatchString(name) {
+	if !IsChromeCacheEntryPath(rel) {
 		scan.unknown = append(scan.unknown, UnknownObject{Path: abs, RelativePath: rel, Kind: "metadata", Reason: "cache index or metadata file preserved"})
 		return nil
 	}

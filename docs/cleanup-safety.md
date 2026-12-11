@@ -34,9 +34,10 @@ not a safety boundary, so the gate is enforced in code.
 | `macdiag clean --proposals` | Read-only native product proposals (Homebrew, non-executable) |
 | `macdiag clean --proposals --product pip` | Read-only pip wheel-cache proposals (non-executable) |
 | `macdiag clean --proposals --product chrome` | Read-only Chrome generated-cache proposals (non-executable) |
+| `macdiag clean --proposals --product vscode` | Read-only Microsoft Visual Studio Code cache proposals (non-executable) |
 | `macdiag clean --proposals --product homebrew` | Same as the default Homebrew proposals |
 | `macdiag clean --proposals --json` | Machine-readable read-only proposals |
-| `macdiag clean --plan --product pip\|chrome` | Write an immutable, expiring cache plan; deletes nothing |
+| `macdiag clean --plan --product pip\|chrome\|vscode` | Write an immutable, expiring cache plan; deletes nothing |
 | `macdiag clean --apply <plan-id> --confirm <plan-id>` | Revalidate and execute exactly that plan |
 | `macdiag clean --analyze` | Read-only disk usage report |
 | `macdiag clean --analyze --json` | Machine-readable read-only report |
@@ -45,15 +46,16 @@ not a safety boundary, so the gate is enforced in code.
 | `macdiag analyze --deep --json` | Machine-readable deep discovery (unchanged) |
 
 `clean --no-color` remains accepted for read-only output. `--json` requires
-`--analyze`, `--plan` or `--proposals` and is rejected with `--apply`. `--plan`,
-`--analyze`, `--proposals` and `--apply` are mutually exclusive. `--product`
-accepts only `pip`, `chrome` and `homebrew`; any other value is rejected. Unknown options
-are rejected by the command parser.
+`--analyze`, `--plan`, `--proposals` or `--apply`. `--plan`, `--analyze`,
+`--proposals` and `--apply` are mutually exclusive. `--product` accepts only
+`pip`, `chrome`, `vscode` and `homebrew`; any other value is rejected. Unknown
+options are rejected by the command parser.
 
 ## pip wheel-cache planning and execution (Phase 3.2)
 
-Planning and execution cover pip wheel caches and Chrome generated caches.
-Homebrew remains read-only.
+Planning and execution cover pip wheel caches, Chrome generated caches and
+Microsoft Visual Studio Code generated caches. Homebrew remains read-only in
+Phase 3.5.
 
 `clean --proposals --product pip` detects Python interpreters with `python3 -m
 pip`, records each interpreter's `sys.prefix`, `sys.base_prefix`, site-packages
@@ -159,6 +161,61 @@ writes happen in a cache whose index is stale by then, which the next start
 reconciles; no cache operation is atomic against a process that owns the
 directory.
 
+## VS Code generated-cache planning and execution
+
+Microsoft Visual Studio Code uses the same plan and apply contract with its own
+policy (schema 2, policy 1). The verified user-data root is
+`~/Library/Application Support/Code`; the supported app is identified by the
+bundle name `Code` and the bundle identifier `com.microsoft.VSCode`. Cursor,
+Windsurf, VSCodium and Insiders are not detected.
+
+Eligible targets are exactly the generated code-cache entries
+`CachedData/<40 hex commit>/chrome/js|wasm/<16 hex>_<stream>` and upstream-named
+cached extension VSIX downloads directly under `CachedExtensionVSIXs`. A single
+predicate (`IsVSCodeCacheEntryPath`) is used by discovery, planning and
+execution. It rejects signature archives (`.sigzip`), dot-prefixed in-flight
+and temporary downloads, `.tmp`, `.part`, `.lock`, `.incomplete` names, cache
+index files and every path outside those two shapes. Signature archives can
+otherwise resemble a platform-suffixed VSIX name, so the exclusion is explicit
+rather than incidental.
+
+Discovery preserves, and planning never accepts: `User` settings, keybindings,
+snippets, profiles, workspace and global storage, local history, backups,
+open-editor recovery state, installed extensions and extension configuration
+and credentials, AI models, updater and ShipIt caches, `.trash`, cache indexes
+and project files. Unknown objects stay explicitly reported.
+
+- Planning refuses while any Microsoft Visual Studio Code process or helper is
+  running; a failed process probe is `unknown`, not idle.
+- Applying re-proves the installation identity and the user-data root boundary,
+  revalidates every ancestor and target identity, and re-probes activity before
+  preflight, before the first removal, and at each batch boundary once at least
+  250 ms of the run have elapsed. A running editor or a failed probe stops the
+  remaining work and reports it as skipped. The editor is never quit, signalled
+  or killed.
+- Removal uses `os.Root`-scoped removal of individual generated cache files.
+  No directory is recursively deleted, and no settings, extension or project
+  data is touched.
+
+Verified behavior reference: VS Code regenerates `CachedData` entries and
+re-downloads cached VSIX archives on demand; removing these files is a cache
+miss, not an extension uninstall. An isolated live cold-restart with disposable
+user-data and extension directories is not run automatically by the test suite
+because it requires an interactive GUI session; the unit and integration suites
+use disposable fixtures and a real `.app` bundle only for identity metadata.
+
+## Compact reporting and durable execution reports
+
+Proposal, plan and execution output is compact by default: long path lists are
+bounded to a sample and the summary reports counts and totals. `--verbose`
+prints every path. `--json` prints exactly one machine-readable document, so an
+apply never mixes a prompt or prose into JSON stdout; non-interactive
+confirmation must use `--confirm`. Every apply attempt, including a rejected
+one, writes a complete, owner-only JSON report to a new file under
+`~/Library/Application Support/macdiag/reports` (relocatable with
+`$MACDIAG_STATE_DIR`) and reports the path. Existing reports are never
+overwritten.
+
 ## Rejected compatibility surface
 
 These flags now return an explicit error instead of mutating or being silently
@@ -213,7 +270,7 @@ contract, detection rules and inventory limits.
 
 ## Deferred behavior
 
-- adapters beyond pip and Chrome for executable plans (Homebrew stays read-only)
+- adapters beyond pip, Chrome, VS Code and Homebrew for executable plans
 - APFS snapshot and purgeable reconciliation
 - durable audit logging beyond the execution report
 - redacted export of plans and reports

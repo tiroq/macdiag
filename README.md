@@ -168,6 +168,7 @@ Read-only native product proposals (non-executable):
 ./bin/macdiag clean --proposals
 ./bin/macdiag clean --proposals --product pip
 ./bin/macdiag clean --proposals --product chrome
+./bin/macdiag clean --proposals --product vscode
 ./bin/macdiag clean --proposals --product homebrew
 ./bin/macdiag clean --proposals --json
 ```
@@ -196,16 +197,45 @@ Plan and apply a bounded Chrome generated-cache cleanup the same way:
 Only generated cache entry files (`<16 hex>_<stream>`) inside
 `~/Library/Caches/Google/Chrome/<profile>/Cache/Cache_Data` and
 `Code Cache/{js,wasm}` are eligible. Chrome must not be running: the executor
-re-checks for any Chrome process or helper before removal and again at every
-batch boundary, stops the remaining work when one appears (or when the check
-cannot be made), and never quits or signals the browser. Cookies, passwords,
-history, bookmarks, IndexedDB, Local Storage, Service Workers, extensions,
-profiles, AI models, `GPUCache`, `Storage`, `image_cache`, cache index files and
-Application Support data are preserved. The Chromium cache index is left in
-place; it is rebuilt from the remaining entry files on the next browser start.
+re-checks for any Chrome process or helper before removal and at each batch
+boundary once at least 250 ms of the run have elapsed, stops the remaining work
+when one appears (or when the check cannot be made), and never quits or signals
+the browser. Cookies, passwords, history, bookmarks, IndexedDB, Local Storage,
+Service Workers, extensions, profiles, AI models, `GPUCache`, `Storage`,
+`image_cache`, cache index files and Application Support data are preserved.
+The Chromium cache index is left in place; it is rebuilt from the remaining
+entry files on the next browser start.
 Removal is batched, so per-target cost is constant instead of re-reading the
 cache leaf before every unlink: a full profile with ~110k eligible entries is a
 bounded run of tens of seconds rather than a quadratic one.
+
+Plan and apply a bounded VS Code generated-cache cleanup the same way:
+
+```bash
+./bin/macdiag clean --plan --product vscode
+./bin/macdiag clean --apply plan-0123456789abcdef --confirm plan-0123456789abcdef
+```
+
+Only generated code-cache entries (`CachedData/<40 hex commit>/chrome/js|wasm/
+<16 hex>_<stream>`) and upstream-named cached VSIX downloads directly under
+`CachedExtensionVSIXs` are eligible. Signature archives (`.sigzip`), temporary
+and in-flight downloads, `.trash`, cache indexes, settings, keybindings,
+snippets, profiles, workspace/global storage, installed extensions, extension
+credentials, local history, backups, recovery state, AI models, updater caches
+and project files are preserved. VS Code must not be running: the executor
+re-checks for any editor process or helper before removal and at each batch
+boundary once at least 250 ms of the run have elapsed, stops on a running editor
+or a failed probe, and never quits or signals it.
+
+Discovery, planning and execution share one path predicate, so a forged plan
+naming a preserved object (for example a platform-suffixed `.sigzip` or a
+dot-prefixed temporary download) is rejected before any removal.
+
+Cleanup reporting is compact by default and bounded on large inventories:
+`--verbose` prints every path, `--json` emits one machine-readable document for
+plans and applies, and every apply writes a durable, non-clobbering JSON
+execution report under `~/Library/Application Support/macdiag/reports` (or
+`$MACDIAG_STATE_DIR/reports`) and prints its path.
 
 Read-only disk usage analysis:
 
@@ -229,12 +259,13 @@ designed. This is enforced in code, not by a confirmation prompt.
 - `macdiag clean` performs read-only storage discovery, not legacy cleanup.
 - `clean --plan` without `--product`, `clean --proposals`, `clean --analyze` and
   `analyze` remain read-only.
-- `clean --plan --product pip|chrome` writes a bounded, expiring,
+- `clean --plan --product pip|chrome|vscode` writes a bounded, expiring,
   digest-protected plan and deletes nothing.
 - `clean --apply <plan-id> --confirm <plan-id>` is the only mutation path. It
   revalidates digest, expiry, cache boundary, target identities, hardlinks,
   symlinks, transient markers and concurrent activity before removing verified
-  cache files. For Chrome it also refuses while any browser process exists.
+  cache files. For Chrome and VS Code it also refuses while any browser or
+  editor process exists. Every attempt writes a durable execution report.
 - `analyze --deep` is unchanged.
 - `--safe`, `--dev`, `--aggressive`, `--all`, `--docker`, `--ollama`,
   `--chrome`, `--brew`, `--xcode`, `--system`, `--yes` and `--dry-run` return
@@ -248,8 +279,9 @@ sessions/history/credentials, local models and datasets, Python and Conda
 environments, browser site storage, cloud-synchronized data, Trash contents,
 system-managed snapshots and swap, and unknown filesystem objects.
 
-Discovery and path classification alone do not make deletion safe. No cleanup
-executor exists yet. Native proposals are always non-executable. See
+Discovery and path classification alone do not make deletion safe. Cleanup
+mutation exists only through the immutable-plan path described above and stays
+disabled for every legacy selector. Native proposals remain non-executable. See
 [docs/cleanup-safety.md](docs/cleanup-safety.md) for the policy and
 [docs/native-adapters.md](docs/native-adapters.md) for the adapter and proposal
 contract.
