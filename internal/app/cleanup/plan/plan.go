@@ -32,6 +32,10 @@ const (
 	// requires a verified Chrome cache root, a strict generated-cache entry
 	// shape and browser inactivity at apply.
 	ChromePolicyVersion = "1"
+	// VSCodePolicyVersion identifies VS Code executor safety semantics. Policy 1
+	// requires a verified Microsoft VS Code user-data root, strict generated
+	// code-cache/VSIX shapes and editor inactivity at apply.
+	VSCodePolicyVersion = "1"
 	// DefaultTTL bounds how long a plan may be applied.
 	DefaultTTL = 15 * time.Minute
 	// MaxTargets bounds one pip plan independently of inventory budgets.
@@ -40,6 +44,12 @@ const (
 	// roughly 110k entry files on a long-lived profile, so the bound is larger
 	// while staying a bound.
 	MaxChromeTargets = 150000
+	// MaxVSCodeTargets bounds one VS Code plan. 150k of the longest supported
+	// entry path stays below the plan byte ceiling; an adversarial blocked
+	// list can still exceed it, in which case Save fails before execution.
+	MaxVSCodeTargets = 150000
+	// VSCodeBatchSize bounds revalidation between VS Code removal batches.
+	VSCodeBatchSize = 256
 	// ChromeBatchSize bounds how many Chrome targets between ancestor and
 	// marker revalidation passes. A 100k-entry leaf re-read once per 256
 	// unlinks stays linear; the cost of the residual window is bounded to 256
@@ -102,6 +112,19 @@ var pipPolicy = productPolicy{
 	batchSize:     1,
 }
 
+var vscodePolicy = productPolicy{
+	version:       VSCodePolicyVersion,
+	preconditions: vscodePreconditions,
+	maxTargets:    MaxVSCodeTargets,
+	maxPlanBytes:  planByteCeiling,
+	validTarget:   native.IsVSCodeCacheEntryPath,
+	validDir:      native.IsVSCodeCacheDirectoryPath,
+	ancestors:     native.PathAncestors,
+	activity:      native.DetectVSCodeActivity,
+	verifyRoot:    verifyVSCodeRoot,
+	batchSize:     VSCodeBatchSize,
+}
+
 var chromePolicy = productPolicy{
 	version:       ChromePolicyVersion,
 	preconditions: chromePreconditions,
@@ -121,6 +144,8 @@ func policyFor(product string) (productPolicy, bool) {
 		return pipPolicy, true
 	case native.ChromeProduct:
 		return chromePolicy, true
+	case native.VSCodeProduct:
+		return vscodePolicy, true
 	}
 	return productPolicy{}, false
 }
@@ -197,6 +222,20 @@ var pipPreconditions = []string{
 	"only <cache>/wheels/<hex>/.../<file>.whl is removed; no directory, origin.json, HTTP cache, environment, installed package or configuration is touched",
 }
 
+var vscodePreconditions = []string{
+	"exactly one verified Microsoft Visual Studio Code user-data root produced the plan",
+	"installation identity (Code, com.microsoft.VSCode) revalidated at apply",
+	"plan integrity digest revalidated at apply",
+	"plan expiration revalidated at apply",
+	"exact plan confirmation supplied at apply",
+	"user-data root canonical boundary, device and inode revalidated at apply",
+	"no Microsoft Visual Studio Code process or helper is running at apply; the editor is never quit or signalled",
+	"every target is a generated code-cache entry under CachedData/<40 hex>/chrome/js|wasm or an upstream-named cached VSIX directly under CachedExtensionVSIXs",
+	"every target revalidated: regular single-link file, expected parent, device, inode, size and modification time",
+	"every ancestor directory revalidated: real directory, unchanged device and inode, no symlink",
+	"only verified generated cache files are removed; User settings, keybindings, snippets, profiles, workspace and global storage, installed extensions, extension configuration and credentials, local history, backups, open-editor recovery state, AI models, updater and ShipIt caches and project files are untouched",
+}
+
 var chromePreconditions = []string{
 	"exactly one verified Google Chrome cache root produced the plan",
 	"plan integrity digest revalidated at apply",
@@ -239,6 +278,27 @@ func Build(now time.Time, report native.PipReport, ttl time.Duration) (Plan, err
 		Active:         report.ActiveTransactions,
 		CacheRoot:      report.CacheRoot,
 		CanonicalRoot:  report.CacheCanonicalRoot,
+		CacheDevice:    report.CacheDevice,
+		CacheInode:     report.CacheInode,
+		Targets:        report.Targets,
+		Directories:    report.Directories,
+		Blocked:        report.Blocked,
+	}, ttl)
+}
+
+// BuildVSCode converts a verified Microsoft Visual Studio Code cache report
+// into a plan. A running editor is not a viable plan base: its caches change
+// under the scan.
+func BuildVSCode(now time.Time, report native.VSCodeReport, ttl time.Duration) (Plan, error) {
+	return build(now, scanInput{
+		Product:        report.Product,
+		AdapterID:      report.AdapterID,
+		AdapterVersion: report.AdapterVersion,
+		State:          report.State,
+		Blockers:       report.Blockers,
+		Active:         report.AppActive,
+		CacheRoot:      report.CacheRoot,
+		CanonicalRoot:  report.CanonicalRoot,
 		CacheDevice:    report.CacheDevice,
 		CacheInode:     report.CacheInode,
 		Targets:        report.Targets,

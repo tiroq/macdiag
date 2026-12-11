@@ -109,6 +109,27 @@ func stubChromePlanScan(t *testing.T, report native.ChromeReport) {
 	t.Cleanup(func() { scanChromeForPlan = previous })
 }
 
+func stubVSCodePlanScan(t *testing.T, report native.VSCodeReport) {
+	t.Helper()
+	previous := scanVSCodeForPlan
+	scanVSCodeForPlan = func(context.Context) native.VSCodeReport { return report }
+	t.Cleanup(func() { scanVSCodeForPlan = previous })
+}
+
+func detectedVSCodeReport(root string) native.VSCodeReport {
+	return native.VSCodeReport{
+		SchemaVersion:  native.SchemaVersion,
+		GeneratedAt:    time.Unix(1700000000, 0).UTC(),
+		AdapterID:      native.VSCodeAdapterID,
+		AdapterVersion: native.VSCodeAdapterVersion,
+		Product:        native.VSCodeProduct,
+		State:          native.StateDetected,
+		CacheRoot:      root,
+		CanonicalRoot:  root,
+		Caches:         []native.VSCodeCache{},
+	}
+}
+
 func detectedChromeReport(home string) native.ChromeReport {
 	return native.ChromeReport{
 		SchemaVersion:  native.SchemaVersion,
@@ -168,3 +189,47 @@ func TestRunCleanupPlanChromeActiveBrowserIsRejected(t *testing.T) {
 }
 
 type outputBuffer struct{ bytes.Buffer }
+
+func TestRunCleanupPlanVSCodeZeroTargetsIsNoOp(t *testing.T) {
+	root := t.TempDir()
+	state := t.TempDir()
+	t.Setenv("MACDIAG_STATE_DIR", state)
+	stubVSCodePlanScan(t, detectedVSCodeReport(root))
+
+	var output bytes.Buffer
+	cmd := &cobra.Command{}
+	cmd.SetOut(&output)
+	cmd.SetContext(context.Background())
+	if err := runCleanupPlan(cmd, cleanFlags{Product: native.VSCodeAdapterID}); err != nil {
+		t.Fatalf("empty vscode inventory must be a no-op, got %v", err)
+	}
+	text := output.String()
+	if !strings.Contains(text, "Status: no_eligible_targets") {
+		t.Fatalf("missing no-op status: %s", text)
+	}
+	if strings.Contains(text, "Apply with:") {
+		t.Fatalf("zero targets must not print an Apply command: %s", text)
+	}
+	if _, err := os.Stat(filepath.Join(state, "plans")); !os.IsNotExist(err) {
+		t.Fatalf("zero-target vscode plan must not be persisted: %v", err)
+	}
+}
+
+func TestRunCleanupPlanVSCodeZeroTargetsJSON(t *testing.T) {
+	root := t.TempDir()
+	state := t.TempDir()
+	t.Setenv("MACDIAG_STATE_DIR", state)
+	stubVSCodePlanScan(t, detectedVSCodeReport(root))
+
+	var output bytes.Buffer
+	cmd := &cobra.Command{}
+	cmd.SetOut(&output)
+	cmd.SetContext(context.Background())
+	if err := runCleanupPlan(cmd, cleanFlags{Product: native.VSCodeAdapterID, JSON: true}); err != nil {
+		t.Fatalf("empty vscode inventory must be a no-op, got %v", err)
+	}
+	text := output.String()
+	if !strings.Contains(text, `"status": "no_eligible_targets"`) || !strings.Contains(text, `"plan_saved": false`) {
+		t.Fatalf("missing no-op JSON: %s", text)
+	}
+}

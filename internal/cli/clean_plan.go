@@ -22,6 +22,11 @@ var scanChromeForPlan = func(ctx context.Context) native.ChromeReport {
 	return native.NewChromeAdapter(native.ChromeOptions{}).Scan(ctx)
 }
 
+// scanVSCodeForPlan is the VS Code planning scan seam; tests replace it.
+var scanVSCodeForPlan = func(ctx context.Context) native.VSCodeReport {
+	return native.NewVSCodeAdapter(native.VSCodeOptions{}).Scan(ctx)
+}
+
 // runCleanupPlan scans one product, builds a bounded plan and persists it.
 // Discovery and planning never delete files. A verified inventory with no
 // removable file is a no-op: no plan is saved and no Apply command is offered.
@@ -46,6 +51,17 @@ var runCleanupPlan = func(cmd *cobra.Command, f cleanFlags) error {
 		built, err := plan.BuildChrome(time.Now(), report, plan.DefaultTTL)
 		if errors.Is(err, plan.ErrNoEligibleTargets) {
 			printChromeNoEligibleTargets(cmd, f, report)
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		p = built
+	case native.VSCodeAdapterID:
+		report := scanVSCodeForPlan(ctx)
+		built, err := plan.BuildVSCode(time.Now(), report, plan.DefaultTTL)
+		if errors.Is(err, plan.ErrNoEligibleTargets) {
+			printVSCodeNoEligibleTargets(cmd, f, report)
 			return nil
 		}
 		if err != nil {
@@ -147,6 +163,43 @@ func printUnknownObjects(out io.Writer, verbose bool, objects []native.UnknownOb
 	for _, line := range unknownLines(objects) {
 		fmt.Fprintln(out, line)
 	}
+}
+
+// printVSCodeNoEligibleTargets reports a complete VS Code inventory with
+// nothing removable.
+func printVSCodeNoEligibleTargets(cmd *cobra.Command, f cleanFlags, report native.VSCodeReport) {
+	out := cmd.OutOrStdout()
+	if f.JSON {
+		_ = encodeJSON(out, struct {
+			Status         string               `json:"status"`
+			State          native.State         `json:"state"`
+			CacheRoot      string               `json:"cache_root"`
+			AppVersion     string               `json:"app_version,omitempty"`
+			AppActive      bool                 `json:"app_active"`
+			Caches         []native.VSCodeCache `json:"caches"`
+			Targets        int                  `json:"targets"`
+			Blocked        int                  `json:"blocked"`
+			Unknown        int                  `json:"unknown_objects"`
+			PlanSaved      bool                 `json:"plan_saved"`
+			PreservedScope []string             `json:"preserved_scope,omitempty"`
+		}{
+			Status: "no_eligible_targets", State: report.State, CacheRoot: report.CanonicalRoot,
+			AppVersion: report.AppVersion, AppActive: report.AppActive, Caches: report.Caches,
+			Blocked: len(report.Blocked), Unknown: len(report.UnknownObjects),
+			PreservedScope: report.PreservedScope, PlanSaved: false,
+		})
+		return
+	}
+	fmt.Fprintln(out, "Status: no_eligible_targets")
+	fmt.Fprintf(out, "Adapter: %s v%s state=%s; app version: %s active=%t\n",
+		report.AdapterID, report.AdapterVersion, report.State, report.AppVersion, report.AppActive)
+	fmt.Fprintf(out, "User data: %s\n", report.CanonicalRoot)
+	for _, cache := range report.Caches {
+		fmt.Fprintf(out, "  %s state=%s targets=%d allocated=%d\n", cache.Name, cache.State, cache.Targets, cache.Allocated)
+	}
+	fmt.Fprintf(out, "Targets: 0; blocked: %d; unknown: %d\n", len(report.Blocked), len(report.UnknownObjects))
+	printUnknownObjects(out, f.Verbose, report.UnknownObjects)
+	fmt.Fprintln(out, "No cleanup plan was saved and no Apply command is available for an empty plan.")
 }
 
 func unknownLines(objects []native.UnknownObject) []string {

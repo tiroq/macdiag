@@ -143,9 +143,9 @@ func validateCleanFlags(f cleanFlags) error {
 	}
 
 	switch f.Product {
-	case "", "pip", "chrome", "homebrew":
+	case "", "pip", "chrome", "vscode", "homebrew":
 	default:
-		return fmt.Errorf("unsupported cleanup product %q: supported products are pip, chrome and homebrew", f.Product)
+		return fmt.Errorf("unsupported cleanup product %q: supported products are pip, chrome, vscode and homebrew", f.Product)
 	}
 	if f.Apply != "" && f.Product != "" {
 		return fmt.Errorf("--product cannot override --apply; the plan carries its product")
@@ -214,7 +214,7 @@ func init() {
 	cleanCmd.Flags().BoolVar(&cleanYes, "yes", false, "Rejected: use --apply and --confirm")
 	cleanCmd.Flags().BoolVar(&cleanNoColor, "no-color", false, "Disable colored output")
 	cleanCmd.Flags().BoolVar(&cleanVerbose, "verbose", false, "Print every path instead of a bounded sample")
-	cleanCmd.Flags().StringVar(&cleanProduct, "product", "", "Cleanup product: pip, chrome or homebrew (proposals/plan)")
+	cleanCmd.Flags().StringVar(&cleanProduct, "product", "", "Cleanup product: pip, chrome, vscode or homebrew (proposals/plan)")
 	cleanCmd.Flags().StringVar(&cleanApply, "apply", "", "Apply a saved plan by exact plan ID")
 	cleanCmd.Flags().StringVar(&cleanConfirm, "confirm", "", "Exact plan ID confirmation for non-interactive --apply")
 }
