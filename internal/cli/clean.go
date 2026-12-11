@@ -26,6 +26,7 @@ var (
 	cleanDryRun     bool
 	cleanYes        bool
 	cleanNoColor    bool
+	cleanVerbose    bool
 	cleanProduct    string
 	cleanApply      string
 	cleanConfirm    string
@@ -49,6 +50,7 @@ type cleanFlags struct {
 	DryRun     bool
 	Yes        bool
 	NoColor    bool
+	Verbose    bool
 	Product    string
 	Apply      string
 	Confirm    string
@@ -89,6 +91,7 @@ error instead of deleting or silently ignoring flags.`,
 			DryRun:     cleanDryRun,
 			Yes:        cleanYes,
 			NoColor:    cleanNoColor,
+			Verbose:    cleanVerbose,
 			Product:    strings.ToLower(strings.TrimSpace(cleanProduct)),
 			Apply:      strings.TrimSpace(cleanApply),
 			Confirm:    strings.TrimSpace(cleanConfirm),
@@ -103,7 +106,7 @@ error instead of deleting or silently ignoring flags.`,
 			return cleanApplyRunner(cmd, f)
 		}
 		if f.Proposals {
-			return cleanProposalsRunner(cmd, f.Product, f.JSON)
+			return cleanProposalsRunner(cmd, f.Product, f.JSON, f.Verbose)
 		}
 		if f.Plan && f.Product != "" {
 			return cleanPlanRunner(cmd, f)
@@ -153,9 +156,6 @@ func validateCleanFlags(f cleanFlags) error {
 	if f.Confirm != "" && f.Apply == "" {
 		return fmt.Errorf("--confirm requires --apply <plan-id>")
 	}
-	if f.JSON && f.Apply != "" {
-		return fmt.Errorf("--json is not supported with --apply")
-	}
 
 	modes := 0
 	if f.Plan {
@@ -174,7 +174,7 @@ func validateCleanFlags(f cleanFlags) error {
 		return fmt.Errorf("--plan, --analyze, --proposals and --apply are mutually exclusive")
 	}
 	if f.JSON && modes == 0 {
-		return fmt.Errorf("--json requires --analyze, --plan or --proposals")
+		return fmt.Errorf("--json requires --analyze, --plan, --proposals or --apply")
 	}
 	return nil
 }
@@ -209,10 +209,11 @@ func init() {
 	cleanCmd.Flags().BoolVar(&cleanPlan, "plan", false, "Plan cleanup (requires --product) or read-only storage discovery")
 	cleanCmd.Flags().BoolVar(&cleanAnalyze, "analyze", false, "Read-only disk usage analysis")
 	cleanCmd.Flags().BoolVar(&cleanProposals, "proposals", false, "Read-only native cleanup proposals")
-	cleanCmd.Flags().BoolVar(&cleanJSON, "json", false, "Output JSON (requires --analyze, --plan or --proposals)")
+	cleanCmd.Flags().BoolVar(&cleanJSON, "json", false, "Output JSON (requires --analyze, --plan, --proposals or --apply)")
 	cleanCmd.Flags().BoolVar(&cleanDryRun, "dry-run", false, "Rejected: legacy cleanup is disabled")
 	cleanCmd.Flags().BoolVar(&cleanYes, "yes", false, "Rejected: use --apply and --confirm")
 	cleanCmd.Flags().BoolVar(&cleanNoColor, "no-color", false, "Disable colored output")
+	cleanCmd.Flags().BoolVar(&cleanVerbose, "verbose", false, "Print every path instead of a bounded sample")
 	cleanCmd.Flags().StringVar(&cleanProduct, "product", "", "Cleanup product: pip, chrome or homebrew (proposals/plan)")
 	cleanCmd.Flags().StringVar(&cleanApply, "apply", "", "Apply a saved plan by exact plan ID")
 	cleanCmd.Flags().StringVar(&cleanConfirm, "confirm", "", "Exact plan ID confirmation for non-interactive --apply")
