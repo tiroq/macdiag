@@ -20,8 +20,25 @@ const bytesPerBlock uint64 = 512
 // It is classification evidence only, never proof of content or safe removal.
 var brewDownloadPattern = regexp.MustCompile(`^[^/]+--.+\.(?:tar\.gz|tar\.xz|tar\.bz2|tbz|zip|dmg|pkg)$`)
 
+// homebrewCacheArtifactPattern is the executor-eligible shape: a completed
+// content-addressed download directly under downloads/. Homebrew names these
+// <url sha256>--<safe basename> (download_strategy.rb in the installed source).
+var homebrewCacheArtifactPattern = regexp.MustCompile(`^downloads/[0-9a-f]{64}--[^/]+\.(?:tar\.gz|tar\.xz|tar\.bz2|tbz|zip|dmg|pkg)$`)
+
 func isHomebrewDownloadArtifact(name string) bool {
 	return brewDownloadPattern.MatchString(name)
+}
+
+// IsHomebrewCacheArtifactPath accepts exactly one completed downloaded cache
+// artifact. Discovery, planning and execution share it.
+func IsHomebrewCacheArtifactPath(relative string) bool {
+	return homebrewCacheArtifactPattern.MatchString(relative)
+}
+
+// IsHomebrewDownloadsDirectoryPath accepts the one directory that holds
+// downloaded artifacts.
+func IsHomebrewDownloadsDirectoryPath(relative string) bool {
+	return relative == "downloads"
 }
 
 type entryKind string
@@ -35,17 +52,20 @@ const (
 )
 
 type cacheEntry struct {
-	AbsPath     string
-	RelPath     string
-	Kind        entryKind
-	FileType    string
-	Device      uint64
-	Inode       uint64
-	LinkCount   uint64
-	Size        uint64
-	Allocated   uint64
-	LinkTarget  string
-	LinkEscapes bool
+	AbsPath         string
+	RelPath         string
+	Kind            entryKind
+	FileType        string
+	Device          uint64
+	Inode           uint64
+	ParentDevice    uint64
+	ParentInode     uint64
+	LinkCount       uint64
+	Size            uint64
+	Allocated       uint64
+	ModTimeUnixNano int64
+	LinkTarget      string
+	LinkEscapes     bool
 }
 
 type inodeKey struct {
@@ -55,6 +75,8 @@ type inodeKey struct {
 
 type cacheScan struct {
 	Root               string
+	RootDevice         uint64
+	RootInode          uint64
 	State              State
 	Entries            []cacheEntry
 	UnknownObjects     []UnknownObject
@@ -93,6 +115,8 @@ func scanCache(ctx context.Context, root string, maxEntries uint64, seen map[ino
 		return scan
 	}
 	device := uint64(rootStat.Dev)
+	scan.RootDevice = device
+	scan.RootInode = uint64(rootStat.Ino)
 	var entries uint64
 
 	markPartial := func(note string) {
@@ -107,8 +131,8 @@ func scanCache(ctx context.Context, root string, maxEntries uint64, seen map[ino
 		})
 	}
 
-	var walk func(dir string) bool
-	walk = func(dir string) bool {
+	var walk func(dir string, dirDevice, dirInode uint64) bool
+	walk = func(dir string, dirDevice, dirInode uint64) bool {
 		if ctx.Err() != nil {
 			markPartial("inventory cancelled: " + ctx.Err().Error())
 			return false
@@ -156,7 +180,9 @@ func scanCache(ctx context.Context, root string, maxEntries uint64, seen map[ino
 				entry := cacheEntry{
 					AbsPath: abs, RelPath: rel, Kind: kindSymlink, FileType: "symlink",
 					Device: uint64(stat.Dev), Inode: uint64(stat.Ino),
+					ParentDevice: dirDevice, ParentInode: dirInode,
 					LinkCount: uint64(stat.Nlink), Size: uint64(maxInt64(info.Size())),
+					ModTimeUnixNano: info.ModTime().UnixNano(),
 				}
 				if allocated, ok := allocatedBytes(stat.Blocks); ok {
 					entry.Allocated = allocated
@@ -189,15 +215,17 @@ func scanCache(ctx context.Context, root string, maxEntries uint64, seen map[ino
 					markPartial("dataless directory skipped: " + rel)
 					continue
 				}
-				if !walk(abs) {
+				if !walk(abs, uint64(stat.Dev), uint64(stat.Ino)) {
 					return false
 				}
 				continue
 			}
 			entry := cacheEntry{
 				AbsPath: abs, RelPath: rel, Device: uint64(stat.Dev), Inode: uint64(stat.Ino),
+				ParentDevice: dirDevice, ParentInode: dirInode,
 				LinkCount: uint64(stat.Nlink), Size: uint64(maxInt64(info.Size())),
-				FileType: fileType(mode),
+				ModTimeUnixNano: info.ModTime().UnixNano(),
+				FileType:        fileType(mode),
 			}
 			if allocated, ok := allocatedBytes(stat.Blocks); ok {
 				entry.Allocated = allocated
@@ -248,7 +276,7 @@ func scanCache(ctx context.Context, root string, maxEntries uint64, seen map[ino
 		return true
 	}
 
-	walk(root)
+	walk(root, device, uint64(rootStat.Ino))
 	return scan
 }
 

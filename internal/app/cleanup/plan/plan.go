@@ -36,6 +36,10 @@ const (
 	// requires a verified Microsoft VS Code user-data root, strict generated
 	// code-cache/VSIX shapes and editor inactivity at apply.
 	VSCodePolicyVersion = "1"
+	// HomebrewPolicyVersion identifies Homebrew executor safety semantics.
+	// Policy 1 requires one verified cache root, content-addressed downloads
+	// only and Homebrew inactivity at apply.
+	HomebrewPolicyVersion = "1"
 	// DefaultTTL bounds how long a plan may be applied.
 	DefaultTTL = 15 * time.Minute
 	// MaxTargets bounds one pip plan independently of inventory budgets.
@@ -48,6 +52,13 @@ const (
 	// entry path stays below the plan byte ceiling; an adversarial blocked
 	// list can still exceed it, in which case Save fails before execution.
 	MaxVSCodeTargets = 150000
+	// MaxHomebrewTargets bounds one Homebrew plan. A downloads directory with
+	// more completed artifacts than this is not planned.
+	MaxHomebrewTargets = 20000
+	// HomebrewBatchSize bounds revalidation between Homebrew removals. One
+	// downloads/ directory read per 32 unlinks stays linear in practice while
+	// bounding the residual window after a marker appears.
+	HomebrewBatchSize = 32
 	// VSCodeBatchSize bounds revalidation between VS Code removal batches.
 	VSCodeBatchSize = 256
 	// ChromeBatchSize bounds how many Chrome targets between ancestor and
@@ -138,6 +149,19 @@ var chromePolicy = productPolicy{
 	batchSize:     ChromeBatchSize,
 }
 
+var homebrewPolicy = productPolicy{
+	version:       HomebrewPolicyVersion,
+	preconditions: homebrewPreconditions,
+	maxTargets:    MaxHomebrewTargets,
+	maxPlanBytes:  planByteCeiling,
+	validTarget:   native.IsHomebrewCacheArtifactPath,
+	validDir:      native.IsHomebrewDownloadsDirectoryPath,
+	ancestors:     native.PathAncestors,
+	activity:      native.DetectHomebrewActivity,
+	verifyRoot:    verifyHomebrewRoot,
+	batchSize:     HomebrewBatchSize,
+}
+
 func policyFor(product string) (productPolicy, bool) {
 	switch product {
 	case native.PipProduct:
@@ -146,6 +170,8 @@ func policyFor(product string) (productPolicy, bool) {
 		return chromePolicy, true
 	case native.VSCodeProduct:
 		return vscodePolicy, true
+	case native.HomebrewAdapterID:
+		return homebrewPolicy, true
 	}
 	return productPolicy{}, false
 }
@@ -236,6 +262,21 @@ var vscodePreconditions = []string{
 	"only verified generated cache files are removed; User settings, keybindings, snippets, profiles, workspace and global storage, installed extensions, extension configuration and credentials, local history, backups, open-editor recovery state, AI models, updater and ShipIt caches and project files are untouched",
 }
 
+var homebrewPreconditions = []string{
+	"exactly one verified Homebrew cache root produced the plan",
+	"a supported Homebrew installation still reports that cache root at apply",
+	"plan integrity digest revalidated at apply",
+	"plan expiration revalidated at apply",
+	"exact plan confirmation supplied at apply",
+	"cache root canonical boundary, device and inode revalidated at apply",
+	"no Homebrew process is running at apply; Homebrew is never signalled, quit or killed",
+	"every target is a completed content-addressed download (<64 hex>--<name>) directly under downloads/",
+	"every target revalidated: regular single-link file, expected parent, device, inode, size and modification time",
+	"every ancestor directory revalidated: real directory, unchanged device and inode, no symlink",
+	"no .lock, .tmp, .part or .incomplete marker exists in downloads/ at apply",
+	"only that downloaded artifact is removed; Cellar, Caskroom, installed packages, repositories, taps, configuration, active downloads, locks, API metadata and unknown artifacts are untouched",
+}
+
 var chromePreconditions = []string{
 	"exactly one verified Google Chrome cache root produced the plan",
 	"plan integrity digest revalidated at apply",
@@ -324,6 +365,38 @@ func BuildChrome(now time.Time, report native.ChromeReport, ttl time.Duration) (
 		Targets:        report.Targets,
 		Directories:    report.Directories,
 		Blocked:        report.Blocked,
+	}, ttl)
+}
+
+// BuildHomebrew converts a verified Homebrew report into a plan. It requires
+// the adapter's single-root inventory and ignores advisory scan blockers
+// (shared cache root, duplicate executable): the report and inventory states
+// gate safety instead.
+func BuildHomebrew(now time.Time, report native.Report, ttl time.Duration) (Plan, error) {
+	inventory := report.Inventory
+	if inventory == nil {
+		reason := "no single verified Homebrew cache root"
+		if len(report.Blockers) > 0 {
+			reason += ": " + strings.Join(report.Blockers, "; ")
+		}
+		return Plan{}, fmt.Errorf("%w: %s", ErrPlanInvalid, reason)
+	}
+	if inventory.State != native.StateDetected {
+		return Plan{}, fmt.Errorf("%w: Homebrew cache inventory state is %s", ErrPlanInvalid, inventory.State)
+	}
+	return build(now, scanInput{
+		Product:        native.HomebrewAdapterID,
+		AdapterID:      report.AdapterID,
+		AdapterVersion: report.AdapterVersion,
+		State:          report.State,
+		Active:         inventory.ActiveTransactions,
+		CacheRoot:      inventory.Root,
+		CanonicalRoot:  inventory.CanonicalRoot,
+		CacheDevice:    inventory.Device,
+		CacheInode:     inventory.Inode,
+		Targets:        inventory.Targets,
+		Directories:    inventory.Directories,
+		Blocked:        inventory.Blocked,
 	}, ttl)
 }
 
