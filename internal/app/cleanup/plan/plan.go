@@ -535,17 +535,53 @@ type Store struct {
 // OpenStore locates the plan directory. MACDIAG_STATE_DIR relocates state only;
 // it never changes which operations a plan authorizes.
 func OpenStore() (Store, error) {
+	base, err := stateBaseDir()
+	if err != nil {
+		return Store{}, err
+	}
+	return Store{Dir: filepath.Join(base, "plans")}, nil
+}
+
+// stateBaseDir is the one trusted MacDiag state directory. A relocated state
+// directory never changes which operations a plan authorizes.
+func stateBaseDir() (string, error) {
 	if base := strings.TrimSpace(os.Getenv("MACDIAG_STATE_DIR")); base != "" {
 		if !filepath.IsAbs(base) {
-			return Store{}, fmt.Errorf("MACDIAG_STATE_DIR must be absolute")
+			return "", fmt.Errorf("MACDIAG_STATE_DIR must be absolute")
 		}
-		return Store{Dir: filepath.Join(base, "plans")}, nil
+		return base, nil
 	}
 	base, err := os.UserConfigDir()
 	if err != nil {
-		return Store{}, fmt.Errorf("resolve config dir: %w", err)
+		return "", fmt.Errorf("resolve config dir: %w", err)
 	}
-	return Store{Dir: filepath.Join(base, "macdiag", "plans")}, nil
+	return filepath.Join(base, "macdiag"), nil
+}
+
+// ensurePrivateDir creates or verifies one owner-only real directory. A
+// pre-existing symlink is rejected before MkdirAll or Chmod could follow it.
+func ensurePrivateDir(dir string) error {
+	if info, err := os.Lstat(dir); err == nil {
+		if !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("%w: state directory is not a real directory", ErrPlanInvalid)
+		}
+	} else if !os.IsNotExist(err) {
+		return err
+	}
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return err
+	}
+	created, err := os.Lstat(dir)
+	if err != nil {
+		return err
+	}
+	if !created.IsDir() || created.Mode()&os.ModeSymlink != 0 {
+		return fmt.Errorf("%w: state directory is not a real directory", ErrPlanInvalid)
+	}
+	if err := os.Chmod(dir, 0o700); err != nil {
+		return err
+	}
+	return checkStoreDir(dir)
 }
 
 // Save writes a plan atomically with owner-only permissions and returns its path.
@@ -556,29 +592,7 @@ func (s Store) Save(p Plan) (string, error) {
 	if err := p.ValidateFormat(); err != nil {
 		return "", err
 	}
-	// Reject an existing symlink before MkdirAll/Chmod, which would follow it
-	// and mutate the link target's permissions.
-	if info, err := os.Lstat(s.Dir); err == nil {
-		if !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
-			return "", fmt.Errorf("%w: plan directory is not a real directory", ErrPlanInvalid)
-		}
-	} else if !os.IsNotExist(err) {
-		return "", err
-	}
-	if err := os.MkdirAll(s.Dir, 0o700); err != nil {
-		return "", err
-	}
-	created, err := os.Lstat(s.Dir)
-	if err != nil {
-		return "", err
-	}
-	if !created.IsDir() || created.Mode()&os.ModeSymlink != 0 {
-		return "", fmt.Errorf("%w: plan directory is not a real directory", ErrPlanInvalid)
-	}
-	if err := os.Chmod(s.Dir, 0o700); err != nil {
-		return "", err
-	}
-	if err := checkStoreDir(s.Dir); err != nil {
+	if err := ensurePrivateDir(s.Dir); err != nil {
 		return "", err
 	}
 	data, err := json.MarshalIndent(p, "", "  ")

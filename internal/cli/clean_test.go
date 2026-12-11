@@ -12,7 +12,7 @@ import (
 var cleanBoolFlags = []string{
 	"plan", "safe", "dev", "aggressive", "all",
 	"docker", "ollama", "chrome", "brew", "xcode", "system",
-	"analyze", "proposals", "json", "dry-run", "yes", "no-color",
+	"analyze", "proposals", "json", "dry-run", "yes", "no-color", "verbose",
 }
 
 var cleanStringFlags = []string{"product", "apply", "confirm"}
@@ -44,7 +44,7 @@ func stubCleanRunners(t *testing.T) *cleanCallCounts {
 		calls.analysis++
 		return nil
 	}
-	cleanProposalsRunner = func(_ *cobra.Command, product string, _ bool) error {
+	cleanProposalsRunner = func(_ *cobra.Command, product string, _, _ bool) error {
 		calls.proposals++
 		calls.lastProduct = product
 		return nil
@@ -149,14 +149,14 @@ func TestCleanCommandSafetyMatrix(t *testing.T) {
 		{name: "analyze with yes rejected", args: []string{"--analyze", "--yes"}, wantErr: true, wantLegacyErr: true},
 		{name: "plan with analyze rejected", args: []string{"--plan", "--analyze"}, wantErr: true},
 		{name: "proposals with plan rejected", args: []string{"--proposals", "--plan"}, wantErr: true},
-		{name: "json alone rejected", args: []string{"--json"}, wantErr: true, wantSubstring: "--json requires --analyze, --plan or --proposals"},
+		{name: "json alone rejected", args: []string{"--json"}, wantErr: true, wantSubstring: "--json requires --analyze, --plan, --proposals or --apply"},
 		{name: "unknown option rejected", args: []string{"--definitely-not-a-flag"}, wantErr: true},
 
 		{name: "unsupported product rejected", args: []string{"--proposals", "--product", "docker"}, wantErr: true, wantSubstring: "unsupported cleanup product"},
 		{name: "product without mode rejected", args: []string{"--product", "pip"}, wantErr: true, wantSubstring: "--product requires"},
 		{name: "product with apply rejected", args: []string{"--apply", "plan-0123456789abcdef", "--product", "pip"}, wantErr: true, wantSubstring: "cannot override"},
 		{name: "confirm alone rejected", args: []string{"--confirm", "plan-0123456789abcdef"}, wantErr: true, wantSubstring: "--confirm requires"},
-		{name: "apply with json rejected", args: []string{"--apply", "plan-0123456789abcdef", "--json"}, wantErr: true, wantSubstring: "--json is not supported"},
+		{name: "apply with json allowed", args: []string{"--apply", "plan-0123456789abcdef", "--json"}, wantApply: true},
 		{name: "apply with plan rejected", args: []string{"--apply", "plan-0123456789abcdef", "--plan"}, wantErr: true, wantSubstring: "mutually exclusive"},
 		{name: "apply with legacy yes rejected", args: []string{"--apply", "plan-0123456789abcdef", "--yes"}, wantErr: true, wantLegacyErr: true},
 	}

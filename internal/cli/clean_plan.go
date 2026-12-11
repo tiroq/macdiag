@@ -2,9 +2,9 @@ package cli
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"time"
 
 	"github.com/spf13/cobra"
@@ -69,27 +69,37 @@ var runCleanupPlan = func(cmd *cobra.Command, f cleanFlags) error {
 func printPlan(cmd *cobra.Command, f cleanFlags, p plan.Plan, path string) error {
 	out := cmd.OutOrStdout()
 	if f.JSON {
-		encoder := json.NewEncoder(out)
-		encoder.SetIndent("", "  ")
-		return encoder.Encode(p)
+		return encodeJSON(out, p)
 	}
 	fmt.Fprintf(out, "Cleanup plan %s\n", p.PlanID)
 	fmt.Fprintf(out, "Product: %s (adapter %s v%s, policy %s, schema %d)\n",
 		p.Product, p.AdapterID, p.AdapterVersion, p.PolicyVersion, p.SchemaVersion)
+	fmt.Fprintln(out, "Status: planned from a complete inventory")
 	fmt.Fprintf(out, "Created: %s; expires: %s\n", p.CreatedAt.Format(time.RFC3339), p.ExpiresAt.Format(time.RFC3339))
 	fmt.Fprintf(out, "Cache root: %s (device=%d inode=%d)\n", p.CacheCanonicalRoot, p.CacheDevice, p.CacheInode)
 	fmt.Fprintf(out, "Targets: %d; blocked: %d\n", len(p.Targets), len(p.Blocked))
-	for _, target := range p.Targets {
-		fmt.Fprintf(out, "  remove %s allocated=%d inode=%d mtime=%d\n",
-			target.RelativePath, target.Allocated, target.Inode, target.ModTimeUnixNano)
-	}
-	for _, blocked := range p.Blocked {
-		fmt.Fprintf(out, "  blocked %s: %s\n", blocked.RelativePath, blocked.Reason)
-	}
-	fmt.Fprintf(out, "Conditional reclaim: 0..%d bytes\n", p.EstimatedReclaimMax)
+	fmt.Fprintf(out, "Observed allocation: %d bytes; conditional reclaim: 0..%d bytes\n", p.EstimatedReclaimMax, p.EstimatedReclaimMax)
 	fmt.Fprintf(out, "Basis: %s\n", p.ReclaimBasis)
-	fmt.Fprintf(out, "Saved: %s\n", path)
+	if f.Verbose {
+		for _, target := range p.Targets {
+			fmt.Fprintln(out, verboseTargetLine(target))
+		}
+		for _, blocked := range p.Blocked {
+			fmt.Fprintln(out, blockedLine(blocked))
+		}
+	} else {
+		fmt.Fprintln(out, sampleNote(len(p.Targets)))
+		printSample(out, len(p.Targets), func(index int) string { return targetLine(p.Targets[index]) })
+		if len(p.Blocked) > 0 {
+			fmt.Fprintln(out, sampleNote(len(p.Blocked)))
+			printSample(out, len(p.Blocked), func(index int) string { return blockedLine(p.Blocked[index]) })
+		}
+	}
+	fmt.Fprintf(out, "Plan saved: %s\n", path)
 	fmt.Fprintf(out, "Apply with: macdiag clean --apply %s --confirm %s\n", p.PlanID, p.PlanID)
+	if !f.Verbose {
+		fmt.Fprintln(out, "Full detail: rerun with --verbose; JSON: --json")
+	}
 	return nil
 }
 
@@ -98,9 +108,7 @@ func printPlan(cmd *cobra.Command, f cleanFlags, p plan.Plan, path string) error
 func printChromeNoEligibleTargets(cmd *cobra.Command, f cleanFlags, report native.ChromeReport) {
 	out := cmd.OutOrStdout()
 	if f.JSON {
-		encoder := json.NewEncoder(out)
-		encoder.SetIndent("", "  ")
-		_ = encoder.Encode(struct {
+		_ = encodeJSON(out, struct {
 			Status         string       `json:"status"`
 			State          native.State `json:"state"`
 			CacheRoot      string       `json:"cache_root"`
@@ -123,10 +131,30 @@ func printChromeNoEligibleTargets(cmd *cobra.Command, f cleanFlags, report nativ
 	fmt.Fprintf(out, "Adapter: %s v%s state=%s\n", report.AdapterID, report.AdapterVersion, report.State)
 	fmt.Fprintf(out, "Cache root: %s (profiles: %d)\n", report.CanonicalRoot, len(report.Profiles))
 	fmt.Fprintf(out, "Targets: 0; blocked: %d; unknown: %d\n", len(report.Blocked), len(report.UnknownObjects))
-	for _, object := range report.UnknownObjects {
-		fmt.Fprintf(out, "  unknown [%s] %s: %s\n", object.Kind, object.RelativePath, object.Reason)
-	}
+	printUnknownObjects(out, f.Verbose, report.UnknownObjects)
 	fmt.Fprintln(out, "No cleanup plan was saved and no Apply command is available for an empty plan.")
+}
+
+func printUnknownObjects(out io.Writer, verbose bool, objects []native.UnknownObject) {
+	if !verbose {
+		fmt.Fprintln(out, sampleNote(len(objects)))
+		printSample(out, len(objects), func(index int) string {
+			object := objects[index]
+			return fmt.Sprintf("  unknown [%s] %s: %s", object.Kind, object.RelativePath, object.Reason)
+		})
+		return
+	}
+	for _, line := range unknownLines(objects) {
+		fmt.Fprintln(out, line)
+	}
+}
+
+func unknownLines(objects []native.UnknownObject) []string {
+	lines := make([]string, 0, len(objects))
+	for _, object := range objects {
+		lines = append(lines, fmt.Sprintf("  unknown [%s] %s: %s", object.Kind, object.RelativePath, object.Reason))
+	}
+	return lines
 }
 
 // printNoEligibleTargets reports a complete inventory with nothing removable.
@@ -135,9 +163,7 @@ func printChromeNoEligibleTargets(cmd *cobra.Command, f cleanFlags, report nativ
 func printNoEligibleTargets(cmd *cobra.Command, f cleanFlags, report native.PipReport) {
 	out := cmd.OutOrStdout()
 	if f.JSON {
-		encoder := json.NewEncoder(out)
-		encoder.SetIndent("", "  ")
-		_ = encoder.Encode(struct {
+		_ = encodeJSON(out, struct {
 			Status    string       `json:"status"`
 			State     native.State `json:"state"`
 			CacheRoot string       `json:"cache_root"`
@@ -160,9 +186,7 @@ func printNoEligibleTargets(cmd *cobra.Command, f cleanFlags, report native.PipR
 	fmt.Fprintf(out, "Cache root: %s\n", report.CacheCanonicalRoot)
 	fmt.Fprintf(out, "Wheel cache: %s\n", report.WheelRoot)
 	fmt.Fprintf(out, "Targets: 0; blocked: %d; unknown: %d\n", len(report.Blocked), len(report.UnknownObjects))
-	for _, object := range report.UnknownObjects {
-		fmt.Fprintf(out, "  unknown [%s] %s: %s\n", object.Kind, object.RelativePath, object.Reason)
-	}
+	printUnknownObjects(out, f.Verbose, report.UnknownObjects)
 	fmt.Fprintln(out, "No cleanup plan was saved and no Apply command is available for an empty plan.")
 }
 
@@ -170,50 +194,119 @@ func printNoEligibleTargets(cmd *cobra.Command, f cleanFlags, report native.PipR
 var runCleanupApply = func(cmd *cobra.Command, f cleanFlags) error {
 	store, err := plan.OpenStore()
 	if err != nil {
-		return err
+		return emitApplyFailure(cmd, f, rejectedReport(f.Apply, err), err)
 	}
 	p, err := store.Load(f.Apply)
 	if err != nil {
-		return err
+		return emitApplyFailure(cmd, f, rejectedReport(f.Apply, err), err)
 	}
 	// The removal budget follows the plan size: a 100k-entry Chrome plan is
 	// legitimate and takes tens of seconds, so a flat timeout is not used.
 	ctx, cancel := context.WithTimeout(cmd.Context(), plan.ExecutionTimeout(len(p.Targets)))
 	defer cancel()
-	report, applyErr := plan.Apply(ctx, p, plan.Options{
+	options := plan.Options{
 		Confirm: f.Confirm,
 		Input:   cmd.InOrStdin(),
 		Output:  cmd.OutOrStdout(),
 		Store:   &store,
-	})
-	printApplyReport(cmd, report)
-	return applyErr
+	}
+	if f.JSON {
+		// Keep stdout valid JSON: never print an interactive prompt or
+		// diagnostic prose there. Confirmation then requires --confirm.
+		options.Input = nil
+		options.Output = io.Discard
+	}
+	report, applyErr := plan.Apply(ctx, p, options)
+	reportPath, reportErr := persistExecutionReport(report)
+	printApplyReport(cmd, f, report, reportPath, reportErr)
+	return joinExecutionErrors(applyErr, reportErr)
 }
 
-func printApplyReport(cmd *cobra.Command, report plan.Report) {
+func rejectedReport(planID string, cause error) plan.Report {
+	now := time.Now().UTC()
+	return plan.Report{
+		SchemaVersion: plan.ReportSchemaVersion,
+		PlanID:        planID,
+		Status:        "rejected",
+		StartedAt:     now,
+		FinishedAt:    now,
+		Operations:    []plan.Operation{},
+		Preflight:     []string{cause.Error()},
+	}
+}
+
+func emitApplyFailure(cmd *cobra.Command, f cleanFlags, report plan.Report, cause error) error {
+	path, reportErr := persistExecutionReport(report)
+	printApplyReport(cmd, f, report, path, reportErr)
+	return joinExecutionErrors(cause, reportErr)
+}
+
+func joinExecutionErrors(applyErr, reportErr error) error {
+	if reportErr != nil {
+		reportErr = fmt.Errorf("execution report persistence failed: %w", reportErr)
+	}
+	return errors.Join(applyErr, reportErr)
+}
+
+func persistExecutionReport(report plan.Report) (string, error) {
+	store, err := plan.OpenReportStore()
+	if err != nil {
+		return "", err
+	}
+	return store.Write(report)
+}
+
+// applyOutput keeps machine-readable stdout a single JSON document while
+// reporting where the durable execution evidence was written.
+type applyOutput struct {
+	plan.Report
+	ReportPath  string `json:"report_path,omitempty"`
+	ReportError string `json:"report_error,omitempty"`
+}
+
+func printApplyReport(cmd *cobra.Command, f cleanFlags, report plan.Report, reportPath string, reportErr error) {
 	out := cmd.OutOrStdout()
+	if f.JSON {
+		payload := applyOutput{Report: report, ReportPath: reportPath}
+		if reportErr != nil {
+			payload.ReportError = reportErr.Error()
+		}
+		_ = encodeJSON(out, payload)
+		return
+	}
+
+	duration := report.FinishedAt.Sub(report.StartedAt)
 	fmt.Fprintf(out, "Cleanup execution %s: %s\n", report.PlanID, report.Status)
 	fmt.Fprintf(out, "Product: %s (adapter %s v%s, policy %s)\n", report.Product, report.AdapterID, report.AdapterVersion, report.PolicyVersion)
-	fmt.Fprintf(out, "Started: %s; finished: %s\n", report.StartedAt.Format(time.RFC3339), report.FinishedAt.Format(time.RFC3339))
+	if !report.PlanExpiresAt.IsZero() {
+		fmt.Fprintf(out, "Plan: %s; digest: %s; expires: %s\n", report.PlanID, report.PlanDigest, report.PlanExpiresAt.Format(time.RFC3339))
+	}
+	fmt.Fprintf(out, "Started: %s; finished: %s; duration: %s\n",
+		report.StartedAt.Format(time.RFC3339), report.FinishedAt.Format(time.RFC3339), duration.Round(time.Millisecond))
 	fmt.Fprintf(out, "Planned: %d; executed: %d; skipped: %d; failed: %d; partial: %t\n",
 		report.Planned, report.Executed, report.Skipped, report.Failed, report.Partial)
+	fmt.Fprintf(out, "Observed allocation: %d bytes; conditional reclaim: 0..%d bytes\n",
+		report.ObservedAllocatedBytes, report.PlannedAllocatedBytes)
 	if report.StopReason != "" {
 		fmt.Fprintf(out, "Stopped: %s\n", report.StopReason)
 	}
-	for _, operation := range report.Operations {
-		fmt.Fprintf(out, "  %s %s", operation.Status, operation.RelativePath)
-		if operation.Reason != "" {
-			fmt.Fprintf(out, " (%s)", operation.Reason)
+	groups := groupOperationReasons(report.Operations)
+	if len(groups) > 0 {
+		fmt.Fprintln(out, "Failure reasons:")
+		limit := len(groups)
+		if limit > failureGroupLimit {
+			limit = failureGroupLimit
 		}
-		fmt.Fprintln(out)
-	}
-	for _, blocked := range report.Blocked {
-		fmt.Fprintf(out, "  blocked %s: %s\n", blocked.RelativePath, blocked.Reason)
+		for _, group := range groups[:limit] {
+			fmt.Fprintf(out, "  %d x %s\n", group.Count, group.Reason)
+		}
+		if len(groups) > limit {
+			fmt.Fprintf(out, "  ... %d more reason groups\n", len(groups)-limit)
+		}
 	}
 	for _, preflight := range report.Preflight {
 		fmt.Fprintln(out, "Preflight:", preflight)
 	}
-	fmt.Fprintf(out, "Observed allocation of removed targets: %d bytes\n", report.ObservedAllocatedBytes)
 	fmt.Fprintf(out, "Free space before: %s; after: %s\n", byteValue(report.FreeBytesBefore), byteValue(report.FreeBytesAfter))
 	if report.FreeSpaceDelta != nil {
 		fmt.Fprintf(out, "Actual free-space delta: %+d bytes\n", *report.FreeSpaceDelta)
@@ -221,4 +314,24 @@ func printApplyReport(cmd *cobra.Command, report plan.Report) {
 		fmt.Fprintln(out, "Actual free-space delta: unknown")
 	}
 	fmt.Fprintln(out, "Deleted file sizes are not equated with reclaimed space.")
+	if reportPath != "" {
+		fmt.Fprintf(out, "Execution report: %s\n", reportPath)
+	}
+	if reportErr != nil {
+		fmt.Fprintf(out, "Execution report persistence failed: %s\n", reportErr)
+	}
+
+	if f.Verbose {
+		printAllLines(out, operationSample(report.Operations))
+		for _, blocked := range report.Blocked {
+			fmt.Fprintln(out, blockedLine(blocked))
+		}
+	} else {
+		fmt.Fprintf(out, "Blocked operations: %d\n", len(report.Blocked))
+		fmt.Fprintln(out, sampleNote(len(report.Operations)))
+		printSample(out, len(report.Operations), func(index int) string {
+			return operationLine(report.Operations[index])
+		})
+		fmt.Fprintln(out, "Full detail: rerun with --verbose; JSON: --json")
+	}
 }

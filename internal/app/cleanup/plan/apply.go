@@ -29,6 +29,9 @@ var (
 	ErrPartialExecution = errors.New("cleanup execution was partial")
 )
 
+// ReportSchemaVersion identifies the serialized execution-report contract.
+const ReportSchemaVersion = 1
+
 // Operation records the final state of one planned target.
 type Operation struct {
 	RelativePath string `json:"relative_path"`
@@ -40,15 +43,21 @@ type Operation struct {
 // Report is the execution record. Planned allocation is not reclaimed space:
 // allocation and APFS free-space delta are reported separately.
 type Report struct {
-	PlanID         string    `json:"plan_id"`
-	Product        string    `json:"product"`
-	AdapterID      string    `json:"adapter_id"`
-	AdapterVersion string    `json:"adapter_version"`
-	PolicyVersion  string    `json:"policy_version"`
-	Status         string    `json:"status"`
-	StartedAt      time.Time `json:"started_at"`
-	FinishedAt     time.Time `json:"finished_at"`
-	Planned        int       `json:"planned_operations"`
+	SchemaVersion int       `json:"schema_version"`
+	PlanID        string    `json:"plan_id"`
+	PlanDigest    string    `json:"plan_digest,omitempty"`
+	PlanCreatedAt time.Time `json:"plan_created_at,omitzero"`
+	PlanExpiresAt time.Time `json:"plan_expires_at,omitzero"`
+
+	Product               string    `json:"product"`
+	AdapterID             string    `json:"adapter_id"`
+	AdapterVersion        string    `json:"adapter_version"`
+	PolicyVersion         string    `json:"policy_version"`
+	Status                string    `json:"status"`
+	StartedAt             time.Time `json:"started_at"`
+	FinishedAt            time.Time `json:"finished_at"`
+	Planned               int       `json:"planned_operations"`
+	PlannedAllocatedBytes uint64    `json:"planned_allocated_bytes"`
 
 	Executed int `json:"executed_operations"`
 	Skipped  int `json:"skipped_operations"`
@@ -98,16 +107,21 @@ func Apply(ctx context.Context, p Plan, opts Options) (Report, error) {
 	}
 
 	report := Report{
-		PlanID:         p.PlanID,
-		Product:        p.Product,
-		AdapterID:      p.AdapterID,
-		AdapterVersion: p.AdapterVersion,
-		PolicyVersion:  p.PolicyVersion,
-		Status:         "rejected",
-		StartedAt:      now().UTC(),
-		Planned:        len(p.Targets),
-		Operations:     []Operation{},
-		Blocked:        append([]BlockedOperation{}, p.Blocked...),
+		SchemaVersion:         ReportSchemaVersion,
+		PlanID:                p.PlanID,
+		PlanDigest:            p.Digest,
+		PlanCreatedAt:         p.CreatedAt,
+		PlanExpiresAt:         p.ExpiresAt,
+		Product:               p.Product,
+		AdapterID:             p.AdapterID,
+		AdapterVersion:        p.AdapterVersion,
+		PolicyVersion:         p.PolicyVersion,
+		Status:                "rejected",
+		StartedAt:             now().UTC(),
+		Planned:               len(p.Targets),
+		PlannedAllocatedBytes: p.EstimatedReclaimMax,
+		Operations:            []Operation{},
+		Blocked:               append([]BlockedOperation{}, p.Blocked...),
 	}
 	reject := func(reason string) (Report, error) {
 		report.Preflight = append(report.Preflight, reason)
@@ -312,9 +326,16 @@ func Apply(ctx context.Context, p Plan, opts Options) (Report, error) {
 		}
 	}
 	report.Partial = report.Skipped > 0 || report.Failed > 0
-	if report.Partial {
+	switch {
+	case ctx.Err() != nil:
+		report.Status = "interrupted"
+		if report.StopReason == "" {
+			report.StopReason = "execution cancelled: " + ctx.Err().Error()
+		}
+		report.Partial = true
+	case report.Partial:
 		report.Status = "partial"
-	} else {
+	default:
 		report.Status = "completed"
 	}
 	report.FinishedAt = now().UTC()

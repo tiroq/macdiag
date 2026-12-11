@@ -604,3 +604,25 @@ func TestApplyKeepsRevalidatingEveryPipTarget(t *testing.T) {
 		t.Fatalf("marker must block the next pip target in the same run: %v %+v", err, report)
 	}
 }
+
+func TestApplyCancelledExecutionIsInterrupted(t *testing.T) {
+	f := newApplyFixture(t)
+	opts := f.options()
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	report, err := Apply(ctx, f.plan, opts)
+	if !errors.Is(err, ErrPartialExecution) {
+		t.Fatalf("cancelled apply error = %v, want partial execution", err)
+	}
+	if report.Status != "interrupted" || !report.Partial || report.StopReason == "" {
+		t.Fatalf("interrupted report: status=%q partial=%t stop=%q", report.Status, report.Partial, report.StopReason)
+	}
+	if report.Executed != 0 || report.Skipped != len(f.plan.Targets) {
+		t.Fatalf("cancelled apply executed %d, skipped %d", report.Executed, report.Skipped)
+	}
+	for _, path := range []string{f.one, f.two} {
+		if _, err := os.Lstat(path); err != nil {
+			t.Fatalf("cancelled apply removed %s", path)
+		}
+	}
+}
