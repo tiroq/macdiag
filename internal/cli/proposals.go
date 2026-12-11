@@ -44,8 +44,16 @@ var runNativeProposals = func(cmd *cobra.Command, product string, jsonOutput, ve
 		printChromeProposals(out, report, verbose)
 		return nil
 
+	case native.VSCodeAdapterID:
+		report := native.NewVSCodeAdapter(native.VSCodeOptions{}).Scan(ctx)
+		if jsonOutput {
+			return encodeJSON(out, report)
+		}
+		printVSCodeProposals(out, report, verbose)
+		return nil
+
 	default:
-		return fmt.Errorf("unsupported cleanup product %q: supported products are pip, chrome and homebrew", product)
+		return fmt.Errorf("unsupported cleanup product %q: supported products are pip, chrome, vscode and homebrew", product)
 	}
 }
 
@@ -257,6 +265,67 @@ func printChromeProposals(out io.Writer, report native.ChromeReport, verbose boo
 	}
 	if report.BrowserActive {
 		fmt.Fprintln(out, "Status: browser_active (quit Google Chrome before planning or applying)")
+	} else if report.State == native.StateDetected && len(report.Targets) == 0 {
+		fmt.Fprintln(out, "Status: no_eligible_targets (verified generated-cache inventory is empty)")
+	}
+}
+
+func printVSCodeProposals(out io.Writer, report native.VSCodeReport, verbose bool) {
+	fmt.Fprintln(out, "VS Code generated-cache proposals (read-only; execution requires clean --plan --product vscode)")
+	fmt.Fprintf(out, "Product: vscode (adapter %s v%s, state=%s)\n", report.AdapterID, report.AdapterVersion, report.State)
+	fmt.Fprintf(out, "App: %s installed=%t version=%s bundle=%s\n",
+		report.AppPath, report.AppInstalled, report.AppVersion, report.AppBundleID)
+	fmt.Fprintf(out, "User data: %s\n", report.CanonicalRoot)
+	fmt.Fprintf(out, "Editor active: %t\n", report.AppActive)
+	var planned uint64
+	for _, target := range report.Targets {
+		planned += target.Allocated
+	}
+	fmt.Fprintf(out, "Targets: %d; blocked: %d; unknown: %d; observed allocation: %d bytes; conditional reclaim: 0..%d bytes\n",
+		len(report.Targets), len(report.Blocked), len(report.UnknownObjects), planned, planned)
+	if verbose {
+		for _, cache := range report.Caches {
+			fmt.Fprintf(out, "Cache: %s state=%s path=%s targets=%d allocated=%d\n",
+				cache.Name, cache.State, cache.Path, cache.Targets, cache.Allocated)
+			if len(cache.Preserved) > 0 {
+				fmt.Fprintln(out, "  preserved:", strings.Join(cache.Preserved, ", "))
+			}
+			for _, blocker := range cache.Blockers {
+				fmt.Fprintln(out, "  blocker:", blocker)
+			}
+		}
+		fmt.Fprintf(out, "Supported scope: %s\n", strings.Join(report.SupportedScope, "; "))
+		fmt.Fprintf(out, "Preserved: %s\n", strings.Join(report.PreservedScope, "; "))
+		for _, process := range report.ActiveProcesses {
+			fmt.Fprintf(out, "  running pid=%d %s\n", process.PID, process.Command)
+		}
+		for _, target := range report.Targets {
+			fmt.Fprintf(out, "  remove %s allocated=%d\n", target.RelativePath, target.Allocated)
+		}
+		for _, blocked := range report.Blocked {
+			fmt.Fprintf(out, "  blocked %s: %s\n", blocked.RelativePath, blocked.Reason)
+		}
+		for _, object := range report.UnknownObjects {
+			fmt.Fprintf(out, "  unknown [%s] %s: %s\n", object.Kind, object.RelativePath, object.Reason)
+		}
+		for _, root := range report.ProtectedRoots {
+			fmt.Fprintln(out, "Protected (never scanned):", root)
+		}
+		for _, blocker := range report.Blockers {
+			fmt.Fprintln(out, "Blocker:", blocker)
+		}
+	} else {
+		fmt.Fprintln(out, sampleNote(len(report.Targets)))
+		printSample(out, len(report.Targets), func(index int) string {
+			target := report.Targets[index]
+			return fmt.Sprintf("  remove %s allocated=%d", target.RelativePath, target.Allocated)
+		})
+		if len(report.Targets) > 0 {
+			fmt.Fprintln(out, "Full detail: rerun with --verbose; JSON: --json")
+		}
+	}
+	if report.AppActive {
+		fmt.Fprintln(out, "Status: app_active (quit Visual Studio Code before planning or applying)")
 	} else if report.State == native.StateDetected && len(report.Targets) == 0 {
 		fmt.Fprintln(out, "Status: no_eligible_targets (verified generated-cache inventory is empty)")
 	}

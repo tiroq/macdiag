@@ -586,3 +586,11 @@ func maxInt64(value int64) int64 {
 	}
 	return value
 }
+
+func verifyVSCodeRoot(ctx context.Context, canonical string) (bool, error) {
+	root, err := native.VerifiedVSCodeCacheRoot(ctx)
+	if err != nil {
+		return false, err
+	}
+	return root == canonical, nil
+}

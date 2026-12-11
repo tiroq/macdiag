@@ -367,3 +367,42 @@ func TestNoEligibleVerboseShowsEveryUnknown(t *testing.T) {
 		t.Fatalf("compact no-eligible output is not a bounded sample:\n%s", out.String())
 	}
 }
+
+func TestVSCodeProposalOutputIsBounded(t *testing.T) {
+	report := native.VSCodeReport{
+		SchemaVersion:  native.SchemaVersion,
+		AdapterID:      native.VSCodeAdapterID,
+		AdapterVersion: native.VSCodeAdapterVersion,
+		Product:        native.VSCodeProduct,
+		State:          native.StateDetected,
+		AppInstalled:   true,
+		AppVersion:     "1.150.0",
+		CanonicalRoot:  "/Users/test/Library/Application Support/Code",
+		PreservedScope: []string{"User settings, keybindings and snippets"},
+		Targets:        make([]native.CacheTarget, 15),
+	}
+	for index := range report.Targets {
+		report.Targets[index] = native.CacheTarget{
+			RelativePath: fmt.Sprintf("CachedData/%040x/chrome/js/%016x_0", index, index),
+			Allocated:    1024,
+		}
+	}
+	var out bytes.Buffer
+	printVSCodeProposals(&out, report, false)
+	text := out.String()
+	if lines := strings.Count(text, "\n"); lines > 25 {
+		t.Fatalf("compact vscode proposals printed %d lines:\n%s", lines, text)
+	}
+	if !strings.Contains(text, "Sample (10 of 15") || !strings.Contains(text, "conditional reclaim") {
+		t.Fatalf("compact vscode summary missing bounds:\n%s", text)
+	}
+
+	out.Reset()
+	printVSCodeProposals(&out, report, true)
+	if lines := strings.Count(out.String(), "\n"); lines < 15 {
+		t.Fatalf("verbose vscode proposals printed %d lines", lines)
+	}
+	if !strings.Contains(out.String(), "Preserved: User settings") {
+		t.Fatalf("verbose vscode proposals lost preserved scope:\n%s", out.String())
+	}
+}
