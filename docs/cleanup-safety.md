@@ -37,7 +37,7 @@ not a safety boundary, so the gate is enforced in code.
 | `macdiag clean --proposals --product vscode` | Read-only Microsoft Visual Studio Code cache proposals (non-executable) |
 | `macdiag clean --proposals --product homebrew` | Same as the default Homebrew proposals |
 | `macdiag clean --proposals --json` | Machine-readable read-only proposals |
-| `macdiag clean --plan --product pip\|chrome\|vscode` | Write an immutable, expiring cache plan; deletes nothing |
+| `macdiag clean --plan --product pip\|chrome\|vscode\|homebrew` | Write an immutable, expiring cache plan; deletes nothing |
 | `macdiag clean --apply <plan-id> --confirm <plan-id>` | Revalidate and execute exactly that plan |
 | `macdiag clean --analyze` | Read-only disk usage report |
 | `macdiag clean --analyze --json` | Machine-readable read-only report |
@@ -53,9 +53,9 @@ options are rejected by the command parser.
 
 ## pip wheel-cache planning and execution (Phase 3.2)
 
-Planning and execution cover pip wheel caches, Chrome generated caches and
-Microsoft Visual Studio Code generated caches. Homebrew remains read-only in
-Phase 3.5.
+Planning and execution cover pip wheel caches, Chrome generated caches,
+Microsoft Visual Studio Code generated caches and Homebrew downloaded cache
+artifacts. Repository, Cellar, tap and configuration data remain read-only.
 
 `clean --proposals --product pip` detects Python interpreters with `python3 -m
 pip`, records each interpreter's `sys.prefix`, `sys.base_prefix`, site-packages
@@ -204,6 +204,73 @@ user-data and extension directories is not run automatically by the test suite
 because it requires an interactive GUI session; the unit and integration suites
 use disposable fixtures and a real `.app` bundle only for identity metadata.
 
+## Homebrew downloaded-cache planning and execution (Phase 3.5)
+
+Homebrew uses the same plan, confirmation and report contract with its own
+policy (schema 2, policy 1). The supported root is the canonical `brew --cache`
+root reported by a supported installation (Homebrew 4 or newer). Planning
+requires exactly one verified root across all detected installations: a cache
+root shared by several installations is inventoried once and planned once,
+while multiple distinct roots are rejected because the immutable plan carries a
+single root identity.
+
+The installed Homebrew 7.0.19 implementation establishes the semantics:
+
+- downloads live in `<cache>/downloads/<url sha256>--<safe basename>`, and
+  completed artifacts are independent copies; installed software lives in the
+  Cellar and does not reference them;
+- an in-progress transfer is `<cached location>.incomplete`, and download locks
+  live in Homebrew's `HOMEBREW_LOCKS` directory, not in the cache;
+- formula references are top-level `<name>--<version>.<ext>` symlinks into
+  `downloads/`, while cask references are `<cache>/Cask/<token>--<version>.<ext>`
+  symlinks; Homebrew treats a broken reference as prunable and recreates it on
+  the next download;
+- `<url sha256>--<name>.rb` files are downloaded formula source, not package
+  payloads, and `api`, `api-source`, `bootsnap`, `go_cache`, `go_mod_cache`,
+  `tool-selection`, `linkage.json` and command lists are unrelated metadata or
+  nested caches.
+
+Eligible targets are only completed regular single-link files matching
+`downloads/<64 hex sha256>--<name>.<tar.gz|tar.xz|tar.bz2|tbz|zip|dmg|pkg>`.
+Discovery, planning and execution share `IsHomebrewCacheArtifactPath`.
+Everything else is preserved: Cellar and Caskroom content, installed packages,
+repositories and taps, configuration, formula and cask reference symlinks,
+formula source, extensionless downloads, directories, dataless objects,
+symlinks, multiply-linked files, `.incomplete` transfers, locks and unknown
+objects. Non-directory children of `downloads/` that are not targets are also
+reported as blocked operations; directories are never removed or reported as
+artifacts.
+
+- Planning refuses when incomplete-download evidence exists, when the report or
+  inventory is partial, ambiguous or unknown, or when no eligible artifact
+  exists (`no_eligible_targets`, no plan written).
+- The executor re-discovers a supported installation and requires it to report
+  the plan's cache root. It revalidates the canonical root, device and inode,
+  every ancestor, and every target's identity before removal.
+- Homebrew activity is detected from `/bin/ps` by matching a `bin/brew` entry
+  point or `Library/Homebrew/brew.rb`. Applying probes before preflight (a
+  running process or failed probe rejects the whole plan), again before the
+  first removal, and at each batch boundary once at least 250 ms of the run
+  have elapsed (a process or failed probe then stops the remaining work as
+  `partial`). Homebrew is never signalled, quit or killed.
+- `.lock`, `.tmp`, `.part` and `.incomplete` markers in `downloads/` reject the
+  whole plan at preflight, and stop later batches if they appear mid-run.
+- Only `os.Root`-scoped removal of that one downloaded file is performed. No
+  `brew cleanup`, `autoremove`, `upgrade`, `uninstall`, `prune` or other brew
+  command is executed, and no directory is recursively deleted.
+
+Residual limitation: a Homebrew process that starts between two probes can
+finish or start a download for up to 250 ms plus one batch (32 removals). The
+worst case is a completed artifact removed immediately after it was downloaded
+or a transfer restarted later; installed software, Cellar and configuration are
+never in scope. Removing a cask download leaves its `Cask/` reference dangling
+until Homebrew recreates or prunes it; macdiag preserves the reference and does
+not repair it. Custom cache roots can be inventoried and planned by library
+callers that supply `Options.VerifiedCacheRoots`, but apply re-verifies the root
+by rediscovering installations with default options, so only the recognized
+standard cache locations are executable and CLI plans always use them. The
+cache owner can already delete these files, so macdiag adds no privilege.
+
 ## Compact reporting and durable execution reports
 
 Proposal, plan and execution output is compact by default: long path lists are
@@ -255,17 +322,18 @@ authorizes access:
 - system-managed snapshots and swap
 - unknown filesystem objects
 
-Path classification alone does not make deletion safe. This phase implements no
-executor and makes no claim that a path match is sufficient authorization.
+Path classification alone does not make deletion safe. Mutation exists only
+through an immutable, confirmed plan, and no path match alone authorizes
+removal.
 
 ## Native proposals
 
 `clean --proposals` runs the Homebrew adapter by default; `--product pip` runs
-the pip wheel-cache adapter. Homebrew proposals keep `execution_allowed=false`
-and never execute a native preview or cleanup command. The pip adapter also
-emits only proposals; mutation requires the separate plan and apply steps above.
-Cellar contents, installed packages, configuration and persistent data are
-outside inventory scope. See [native-adapters.md](native-adapters.md) for the
+the pip wheel-cache adapter. Every adapter emits read-only proposals with
+`execution_allowed=false` and never executes a native preview or cleanup
+command; mutation requires the separate plan and apply steps above. Cellar
+contents, installed packages, configuration and persistent data are outside
+inventory scope. See [native-adapters.md](native-adapters.md) for the
 contract, detection rules and inventory limits.
 
 ## Deferred behavior
@@ -278,13 +346,15 @@ contract, detection rules and inventory limits.
 ## Future boundaries
 
 1. **Planner**: read-only, deterministic, emits candidates with provenance and
-   uncertainty; never mutates. Implemented for pip wheel caches.
+   uncertainty; never mutates. Implemented for pip wheel caches, Chrome
+   generated caches, VS Code generated caches and Homebrew downloaded cache
+   artifacts.
 2. **Authorization**: separate reviewed policy plus explicit user approval for
    the concrete plan; no ambient or environment bypass. Implemented as exact
    plan-ID confirmation.
 3. **Executor**: consumes only authorized actions, enforces protected paths,
    revalidates identity before removal and reports partial failure honestly.
-   Implemented for individual pip wheel files and Chrome generated cache entry
-   files.
+   Implemented for individual pip wheel files, Chrome and VS Code generated
+   cache entry files, and Homebrew downloaded cache artifacts.
 
 Legacy cleanup mutation remains unreachable.

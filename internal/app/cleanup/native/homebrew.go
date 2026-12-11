@@ -220,6 +220,16 @@ func (a *HomebrewAdapter) Scan(ctx context.Context) Report {
 		report.Proposals = append(report.Proposals, a.propose(*installation, scan)...)
 	}
 
+	if len(cacheOwners) == 1 {
+		for _, index := range cacheOwners {
+			if scan := scans[index]; scan.State == StateDetected {
+				report.Inventory = buildCacheInventory(report.Installations[index], scan)
+			}
+		}
+	} else if len(cacheOwners) > 1 {
+		report.Blockers = append(report.Blockers, fmt.Sprintf("multiple Homebrew cache roots verified (%d); planning requires exactly one", len(cacheOwners)))
+	}
+
 	report.State = aggregateState(report.Installations, scans)
 	if report.State == StateUnsupported {
 		report.Preview = PreviewCapability{
@@ -740,6 +750,157 @@ func (a *HomebrewAdapter) propose(installation Installation, scan cacheScan) []C
 		})
 	}
 	return proposals
+}
+
+// buildCacheInventory derives the executor-eligible inventory of one verified
+// cache root. Only completed, single-link, content-addressed downloads directly
+// under downloads/ become targets; every other non-directory child of downloads/
+// is blocked with a reason. Directories are never removal candidates.
+func buildCacheInventory(installation Installation, scan cacheScan) *CacheInventory {
+	inventory := &CacheInventory{
+		Root:               installation.CacheRoot,
+		CanonicalRoot:      installation.CacheCanonicalRoot,
+		Device:             scan.RootDevice,
+		Inode:              scan.RootInode,
+		State:              scan.State,
+		ActiveTransactions: scan.ActiveTransactions,
+		Targets:            []CacheTarget{},
+		Directories:        []CacheDirectory{},
+		Blocked:            []CacheBlocked{},
+	}
+	directories := make(map[string]CacheDirectory)
+	for _, entry := range scan.Entries {
+		parts := strings.Split(entry.RelPath, "/")
+		if len(parts) != 2 || parts[0] != "downloads" {
+			continue
+		}
+		if IsHomebrewCacheArtifactPath(entry.RelPath) && entry.Kind == kindArtifact &&
+			entry.FileType == "regular" && entry.LinkCount == 1 {
+			inventory.Targets = append(inventory.Targets, CacheTarget{
+				Path:            entry.AbsPath,
+				RelativePath:    entry.RelPath,
+				Device:          entry.Device,
+				Inode:           entry.Inode,
+				ParentDevice:    entry.ParentDevice,
+				ParentInode:     entry.ParentInode,
+				LinkCount:       entry.LinkCount,
+				Size:            entry.Size,
+				Allocated:       entry.Allocated,
+				ModTimeUnixNano: entry.ModTimeUnixNano,
+				FileType:        entry.FileType,
+			})
+			directories["downloads"] = CacheDirectory{
+				Path:         filepath.Join(scan.Root, "downloads"),
+				RelativePath: "downloads",
+				Device:       entry.ParentDevice,
+				Inode:        entry.ParentInode,
+			}
+			continue
+		}
+		inventory.Blocked = append(inventory.Blocked, CacheBlocked{
+			Path: entry.AbsPath, RelativePath: entry.RelPath, Reason: cacheInventoryBlockReason(entry),
+		})
+	}
+	for _, directory := range directories {
+		inventory.Directories = append(inventory.Directories, directory)
+	}
+	return inventory
+}
+
+func cacheInventoryBlockReason(entry cacheEntry) string {
+	switch {
+	case entry.Kind == kindIncomplete:
+		return "incomplete download; transfer may be active"
+	case entry.Kind == kindLock:
+		return "lock file; transaction metadata preserved"
+	case entry.Kind == kindSymlink && entry.LinkEscapes:
+		return "symlink escapes the canonical cache root; never followed or removed"
+	case entry.Kind == kindSymlink:
+		return "symlink; never followed or removed"
+	case entry.LinkCount > 1:
+		return "multiply-linked file; alias ownership unresolved"
+	case entry.FileType != "regular":
+		return "not a regular downloaded artifact"
+	default:
+		return "not a completed content-addressed download artifact"
+	}
+}
+
+// HomebrewProcess is one running Homebrew process.
+type HomebrewProcess struct {
+	PID     int    `json:"pid"`
+	Command string `json:"command"`
+}
+
+// DetectHomebrewProcesses lists running Homebrew processes. A failed probe
+// returns an error so callers fail closed instead of assuming inactivity.
+func DetectHomebrewProcesses(ctx context.Context) ([]HomebrewProcess, error) {
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, "/bin/ps", "-axo", "pid=,args=").Output()
+	if err != nil {
+		return nil, fmt.Errorf("Homebrew process probe failed: %w", err)
+	}
+	return parseHomebrewProcesses(string(out), os.Getpid()), nil
+}
+
+func parseHomebrewProcesses(output string, self int) []HomebrewProcess {
+	var processes []HomebrewProcess
+	for _, line := range strings.Split(output, "\n") {
+		fields := strings.Fields(line)
+		if len(fields) < 2 {
+			continue
+		}
+		pid, err := strconv.Atoi(fields[0])
+		if err != nil || pid == self {
+			continue
+		}
+		command := strings.Join(fields[1:], " ")
+		if !isHomebrewCommand(command) {
+			continue
+		}
+		if len(command) > 160 {
+			command = command[:160] + "..."
+		}
+		processes = append(processes, HomebrewProcess{PID: pid, Command: command})
+	}
+	return processes
+}
+
+// isHomebrewCommand matches the brew entry point and the Ruby implementation it
+// execs, including renamed prefix copies.
+func isHomebrewCommand(command string) bool {
+	if strings.Contains(command, "/Library/Homebrew/brew.rb") {
+		return true
+	}
+	return strings.Contains(command, "/bin/brew ") || strings.HasSuffix(command, "/bin/brew")
+}
+
+// DetectHomebrewActivity reports whether any Homebrew process is running.
+func DetectHomebrewActivity(ctx context.Context) (bool, error) {
+	processes, err := DetectHomebrewProcesses(ctx)
+	if err != nil {
+		return false, err
+	}
+	return len(processes) > 0, nil
+}
+
+// VerifiedHomebrewCacheRoots rediscovers supported installations and returns
+// their verified canonical cache roots. The executor uses it to prove a plan
+// root is still a Homebrew cache root.
+func VerifiedHomebrewCacheRoots(ctx context.Context) ([]string, error) {
+	report := NewHomebrewAdapter(Options{}).Scan(ctx)
+	var roots []string
+	for _, installation := range report.Installations {
+		if installation.State != StateDetected || installation.CacheState != StateDetected {
+			continue
+		}
+		roots = appendIfMissing(roots, installation.CacheCanonicalRoot)
+	}
+	if len(roots) == 0 {
+		return nil, errors.New("no supported Homebrew installation reports a verified cache root")
+	}
+	return roots, nil
 }
 
 func proposeBlockers(installation Installation, scan cacheScan) []string {

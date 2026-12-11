@@ -128,21 +128,81 @@ Unsupported versions report `unsupported`. Preview output never authorizes
 removal. No `cleanup`, `autoremove`, `prune` or `prune=all` command is issued
 during discovery.
 
-## Blocker and first executor target
+## Homebrew cache executor (Phase 3.5)
 
-Homebrew can produce narrow, per-file cache proposals, but it is a poor first
-executor target:
+The adapter keeps producing read-only proposals, and the same scan now records
+a `CacheInventory` for exactly one verified cache root. The inventory is the
+only plan input for Homebrew; proposals remain non-executable evidence.
 
-- top-level cache names are symlinks into content-addressed `downloads/` files,
-  so the object to remove and the name users see differ;
-- unrelated nested caches (`go_cache`, `go_mod_cache`, API metadata) live under
-  the same root and contain their own lock files;
-- native dry-run output is broad, version-dependent and not proven
-  side-effect-free;
-- installed package safety depends on Homebrew's own reference graph, which this
-  read-only adapter does not rebuild.
+Native semantics verified against the installed Homebrew 7.0.19 source
+(`download_strategy/abstract_file_download_strategy.rb`, `lock_file*`,
+`cleanup.rb`):
 
-pip cache is the first executor integration target (Phase 3.2): its wheel
+- completed downloads are `<cache>/downloads/<url sha256>--<safe basename>`;
+  casks and bottles use the same naming with different basenames;
+- a transfer in progress is `<cached location>.incomplete`; locks are created
+  under `HOMEBREW_LOCKS`, not in the cache;
+- formula references are top-level `<name>--<version>.<ext>` symlinks, and cask
+  references are `<cache>/Cask/<token>--<version>.<ext>` symlinks; Homebrew
+  cleans a broken reference on its next prune and recreates it on the next
+  download;
+- `<url sha256>--<name>.rb` is downloaded formula source, and `api`,
+  `api-source`, `bootsnap`, `go_cache`, `go_mod_cache`, `tool-selection`,
+  `linkage.json` and command lists are unrelated metadata or nested caches;
+- Homebrew's own `brew cleanup` deletes unreferenced downloads and can remove
+  nested caches. macdiag implements none of that: it gets no eligibility from
+  references, ages or cleanup rules.
+
+Plan-eligible targets are exactly completed, regular, single-link files whose
+relative path matches
+`downloads/<64 hex sha256>--<name>.<tar.gz|tar.xz|tar.bz2|tbz|zip|dmg|pkg>`.
+`IsHomebrewCacheArtifactPath` is shared by discovery, planning and execution.
+Non-directory children of `downloads/` that are not targets are recorded as
+blocked with a reason: incomplete transfers, locks, symlinks (including
+escapes), multiply-linked files, formula source, extensionless downloads and
+unknown objects. Directories are never removed and are not reported as
+artifacts. Cellar, Caskroom, installed packages, repositories, taps and
+configuration are never inventoried as removable.
+
+Planning requires `report.state == detected` and exactly one verified cache
+root. A root shared by two installations is inventoried and planned once;
+several distinct roots are rejected because a plan carries one root identity.
+Shared-root and duplicate-executable notices are advisory and do not block a
+single-root plan. Partial, ambiguous or unknown inventory, active transactions
+or zero eligible artifacts reject planning; zero artifacts is the
+`no_eligible_targets` no-op.
+
+Policy 1 uses schema 2 with the shared immutable contract: canonical root,
+device and inode, exact target identity (size, link count, modification time,
+parent device and inode), the `downloads` directory identity, preconditions,
+blocked operations and a digest-derived plan ID. The executor:
+
+- re-runs installation detection and requires a supported installation to still
+  report the plan's canonical cache root;
+- revalidates the root boundary, device and inode, the `downloads` ancestor and
+  every target immediately before removal;
+- re-probes Homebrew activity (`/bin/ps`, matching `bin/brew` or
+  `Library/Homebrew/brew.rb`) before preflight (a running process or failed
+  probe rejects the whole plan), again before the first removal, and at each
+  batch boundary once at least 250 ms of the run have elapsed (it then stops
+  the remaining work as `partial`);
+- rejects the whole plan when `.lock`, `.tmp`, `.part` or `.incomplete` exists
+  in `downloads/` at preflight, and skips later batches when one appears;
+- removes only the planned file with `os.Root.Remove`; it never runs
+  `brew cleanup`, `autoremove`, `upgrade`, `uninstall` or any other brew
+  command, and never deletes a directory.
+
+Limitations: only the recognized standard cache locations are executable,
+because apply re-verifies the root with default adapter options. A library
+caller can inventory and build a plan for a custom root only by supplying
+`Options.VerifiedCacheRoots`; CLI plans never do, and `Apply` rejects such a
+custom root. Plans are bounded at 20,000 targets; a Homebrew process starting
+between probes can affect at most 250 ms plus one batch of 32 removals. Those
+writes are cache artifacts, never installed software. Removing a cask download
+leaves its `Cask/` reference dangling until Homebrew recreates or prunes it;
+macdiag preserves the reference and does not repair it.
+
+pip cache remains the first executor integration target (Phase 3.2): its wheel
 layout is a bounded nested hash chain, entries are independently named, and it
 exposes native cache inspection without package-manager dependency resolution.
 See [cleanup-safety.md](cleanup-safety.md) for the pip planner and executor
@@ -187,6 +247,17 @@ links, unknown objects, active downloads, unsupported versions, command failure
 and timeout, partial inventory, protected Cellar roots, unsafe cache roots,
 stable path-free IDs, and a before/after metadata snapshot proving discovery
 performs zero mutation.
+
+Homebrew executor tests additionally cover realistic `downloads/` layouts,
+formula source and extensionless downloads as blocked objects, multiple distinct
+roots rejected, shared roots planned once, incomplete downloads, symlink
+escapes, hardlinks, changed target identities, replaced `downloads`
+directories, wrong confirmation/expiry, activity before and during removal,
+mid-run marker detection, 2,000-file discovery, 10,000-target plan persistence
+and the 20,000-target bound. The live read-only inventory in this phase was
+performed on Homebrew 7.0.19 at `/usr/local` with cache root
+`~/Library/Caches/Homebrew`; no cache file was deleted.
+
 ## Chrome generated-cache adapter
 
 `native.ChromeAdapter` inventories the generated HTTP and code caches of a

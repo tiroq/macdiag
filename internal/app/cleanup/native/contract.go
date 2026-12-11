@@ -173,6 +173,21 @@ type UnknownObject struct {
 	Reason       string `json:"reason"`
 }
 
+// CacheInventory is the plan-eligible inventory of one verified Homebrew cache
+// root. It is present only when exactly one distinct cache root was verified:
+// the immutable plan contract carries a single root identity.
+type CacheInventory struct {
+	Root               string           `json:"root"`
+	CanonicalRoot      string           `json:"canonical_root"`
+	Device             uint64           `json:"device"`
+	Inode              uint64           `json:"inode"`
+	State              State            `json:"state"`
+	ActiveTransactions bool             `json:"active_transactions"`
+	Targets            []CacheTarget    `json:"targets"`
+	Directories        []CacheDirectory `json:"directories,omitempty"`
+	Blocked            []CacheBlocked   `json:"blocked_operations,omitempty"`
+}
+
 // Report is the complete read-only result of one adapter scan.
 type Report struct {
 	SchemaVersion  int               `json:"schema_version"`
@@ -184,6 +199,7 @@ type Report struct {
 	Preview        PreviewCapability `json:"native_preview"`
 	Installations  []Installation    `json:"installations"`
 	Proposals      []CleanupProposal `json:"proposals"`
+	Inventory      *CacheInventory   `json:"inventory,omitempty"`
 	UnknownObjects []UnknownObject   `json:"unknown_objects,omitempty"`
 	ProtectedRoots []string          `json:"protected_roots,omitempty"`
 	Blockers       []string          `json:"blockers,omitempty"`

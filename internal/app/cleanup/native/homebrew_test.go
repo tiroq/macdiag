@@ -60,6 +60,16 @@ func (f *brewFixture) cacheFile(t *testing.T, name string, size int) string {
 	return path
 }
 
+// downloadsFile writes a file into the real Homebrew downloads directory.
+func (f *brewFixture) downloadsFile(t *testing.T, name string, size int) string {
+	t.Helper()
+	return f.cacheFile(t, filepath.Join("downloads", name), size)
+}
+
+func brewDownloadName(index int, base string) string {
+	return fmt.Sprintf("%064x--%s", index+1, base)
+}
+
 type fakeBrewCommands struct {
 	fixtures   map[string]*brewFixture
 	versions   map[string]string
@@ -956,6 +966,183 @@ func TestHomebrewArtifactClassificationRequiresEvidence(t *testing.T) {
 	}
 	if len(proposalsByRule(report, ruleCacheSymlink)) != 1 {
 		t.Fatalf("symlink not preserved: %+v", report.Proposals)
+	}
+}
+
+func TestHomebrewInventoryUsesContentAddressedDownloads(t *testing.T) {
+	fixture := newBrewFixture(t, "intel")
+	bottle := fixture.downloadsFile(t, brewDownloadName(0, "alpha-1.0.tar.gz"), 4096)
+	cask := fixture.downloadsFile(t, brewDownloadName(1, "tool-2.0.dmg"), 8192)
+	formula := fixture.downloadsFile(t, brewDownloadName(2, "alpha.rb"), 128)
+	binary := fixture.downloadsFile(t, brewDownloadName(3, "tool-darwin-x64"), 256)
+	incomplete := fixture.downloadsFile(t, brewDownloadName(4, "beta-1.0.tar.gz")+".incomplete", 64)
+	lock := fixture.downloadsFile(t, brewDownloadName(5, "gamma-1.0.tar.gz")+".lock", 1)
+	if err := os.Symlink("../"+filepath.Base(bottle), filepath.Join(fixture.cache, "alpha--1.0.tar.gz")); err != nil {
+		t.Fatal(err)
+	}
+	installed := filepath.Join(fixture.cellar, "alpha", "1.0", "bin", "alpha")
+	if err := os.MkdirAll(filepath.Dir(installed), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(installed, []byte("installed"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	report := adapterFor(t, newFakeBrew(fixture), fixture).Scan(context.Background())
+	if report.State != StateDetected || report.Inventory == nil {
+		t.Fatalf("inventory missing: state=%s blockers=%v", report.State, report.Blockers)
+	}
+	inventory := report.Inventory
+	if inventory.CanonicalRoot != fixture.cache || inventory.Device == 0 || inventory.Inode == 0 {
+		t.Fatalf("inventory root identity: %+v", inventory)
+	}
+	if len(inventory.Targets) != 2 {
+		t.Fatalf("targets = %+v, want bottle and cask", inventory.Targets)
+	}
+	want := map[string]bool{filepath.Base(bottle): true, filepath.Base(cask): true}
+	for _, target := range inventory.Targets {
+		if !want[filepath.Base(target.Path)] {
+			t.Fatalf("unexpected target %q", target.Path)
+		}
+		if !IsHomebrewCacheArtifactPath(target.RelativePath) {
+			t.Fatalf("target fails the shared path gate: %q", target.RelativePath)
+		}
+		if target.ParentDevice != inventory.Device || target.ParentInode == 0 || target.LinkCount != 1 {
+			t.Fatalf("target identity incomplete: %+v", target)
+		}
+	}
+	if len(inventory.Directories) != 1 || inventory.Directories[0].RelativePath != "downloads" ||
+		!IsHomebrewDownloadsDirectoryPath(inventory.Directories[0].RelativePath) {
+		t.Fatalf("downloads directory identity: %+v", inventory.Directories)
+	}
+	blocked := make(map[string]string)
+	for _, item := range inventory.Blocked {
+		blocked[filepath.Base(item.RelativePath)] = item.Reason
+	}
+	for _, path := range []string{filepath.Base(formula), filepath.Base(binary), filepath.Base(incomplete), filepath.Base(lock)} {
+		reason, ok := blocked[path]
+		if !ok {
+			t.Fatalf("preserved download %q was neither a target nor blocked: %+v", path, inventory.Blocked)
+		}
+		if reason == "" {
+			t.Fatalf("blocked download %q has no reason", path)
+		}
+	}
+	if _, ok := blocked[filepath.Base(bottle)]; ok {
+		t.Fatalf("eligible target reported blocked: %+v", inventory.Blocked)
+	}
+	if !inventory.ActiveTransactions {
+		t.Fatal("incomplete download must mark active transactions")
+	}
+	for _, target := range inventory.Targets {
+		if target.Path == installed {
+			t.Fatal("Cellar content became an executable target")
+		}
+	}
+}
+
+func TestHomebrewInventoryRequiresOneRoot(t *testing.T) {
+	intel := newBrewFixture(t, "intel")
+	arm := newBrewFixture(t, "arm")
+	intel.downloadsFile(t, brewDownloadName(0, "alpha-1.0.tar.gz"), 512)
+	arm.downloadsFile(t, brewDownloadName(1, "beta-2.0.tar.gz"), 512)
+
+	report := adapterFor(t, newFakeBrew(intel, arm), intel, arm).Scan(context.Background())
+	if report.Inventory != nil {
+		t.Fatalf("multiple distinct roots must not produce one plan inventory: %+v", report.Inventory)
+	}
+	if !strings.Contains(strings.Join(report.Blockers, " "), "multiple Homebrew cache roots") {
+		t.Fatalf("multiple roots not reported: %v", report.Blockers)
+	}
+}
+
+func TestHomebrewInventorySharedRootCountedOnce(t *testing.T) {
+	first := newBrewFixture(t, "intel")
+	second := newBrewFixture(t, "arm")
+	second.cache = first.cache
+	first.downloadsFile(t, brewDownloadName(0, "alpha-1.0.tar.gz"), 512)
+
+	report := adapterFor(t, newFakeBrew(first, second), first, second).Scan(context.Background())
+	if report.Inventory == nil {
+		t.Fatalf("shared single root must produce an inventory: %v", report.Blockers)
+	}
+	if len(report.Inventory.Targets) != 1 {
+		t.Fatalf("shared root targets counted more than once: %+v", report.Inventory.Targets)
+	}
+	if !strings.Contains(strings.Join(report.Blockers, " "), "shared Homebrew cache root") {
+		t.Fatalf("shared root notice missing: %v", report.Blockers)
+	}
+}
+
+func TestHomebrewInventoryBlocksHardlinksAndSymlinks(t *testing.T) {
+	fixture := newBrewFixture(t, "intel")
+	first := fixture.downloadsFile(t, brewDownloadName(0, "alpha-1.0.tar.gz"), 4096)
+	second := filepath.Join(fixture.cache, "downloads", brewDownloadName(1, "beta-1.0.tar.gz"))
+	if err := os.Link(first, second); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(first, filepath.Join(fixture.cache, "downloads", brewDownloadName(2, "link-1.0.tar.gz"))); err != nil {
+		t.Fatal(err)
+	}
+	outside := filepath.Join(fixture.root, "outside.bin")
+	if err := os.WriteFile(outside, make([]byte, 1024), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside, filepath.Join(fixture.cache, "downloads", brewDownloadName(3, "escape-1.0.tar.gz"))); err != nil {
+		t.Fatal(err)
+	}
+
+	report := adapterFor(t, newFakeBrew(fixture), fixture).Scan(context.Background())
+	inventory := report.Inventory
+	if inventory == nil {
+		t.Fatalf("inventory missing: %v", report.Blockers)
+	}
+	if len(inventory.Targets) != 0 {
+		t.Fatalf("hardlinked or symlinked downloads became targets: %+v", inventory.Targets)
+	}
+	if len(inventory.Blocked) != 4 {
+		t.Fatalf("blocked = %+v, want both hardlinks and both symlinks", inventory.Blocked)
+	}
+	var escaped bool
+	for _, item := range inventory.Blocked {
+		if strings.Contains(item.Reason, "escapes") {
+			escaped = true
+		}
+	}
+	if !escaped {
+		t.Fatalf("escape reason missing: %+v", inventory.Blocked)
+	}
+}
+
+func TestHomebrewInventoryLargeDownloads(t *testing.T) {
+	if testing.Short() {
+		t.Skip("large inventory")
+	}
+	fixture := newBrewFixture(t, "intel")
+	const total = 2000
+	for index := range total {
+		fixture.downloadsFile(t, brewDownloadName(index, fmt.Sprintf("pkg-%d.tar.gz", index)), 128)
+	}
+	report := adapterFor(t, newFakeBrew(fixture), fixture).Scan(context.Background())
+	if report.Inventory == nil || len(report.Inventory.Targets) != total {
+		t.Fatalf("large inventory targets = %d", len(report.Inventory.Targets))
+	}
+}
+
+func TestHomebrewProcessParsing(t *testing.T) {
+	output := strings.Join([]string{
+		"101 /usr/local/bin/brew update",
+		"102 /usr/local/Homebrew/Library/Homebrew/brew.rb install wget",
+		"103 /Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+		"104 /tmp/notbrew --cache",
+		"105 /opt/homebrew/bin/brew list",
+	}, "\n")
+	processes := parseHomebrewProcesses(output, 100)
+	if len(processes) != 3 {
+		t.Fatalf("processes = %+v, want three Homebrew processes", processes)
+	}
+	if parsed := parseHomebrewProcesses(output, 101); len(parsed) != 2 {
+		t.Fatalf("self process counted: %+v", parsed)
 	}
 }
 

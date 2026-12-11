@@ -231,6 +231,28 @@ Discovery, planning and execution share one path predicate, so a forged plan
 naming a preserved object (for example a platform-suffixed `.sigzip` or a
 dot-prefixed temporary download) is rejected before any removal.
 
+Plan and apply a bounded Homebrew download-cache cleanup the same way:
+
+```bash
+./bin/macdiag clean --plan --product homebrew
+./bin/macdiag clean --apply plan-0123456789abcdef --confirm plan-0123456789abcdef
+```
+
+Only completed, content-addressed downloaded artifacts directly under
+`$(brew --cache)/downloads/` (`<64 hex sha256>--<name>` with a `.tar.gz`,
+`.tar.xz`, `.tar.bz2`, `.tbz`, `.zip`, `.dmg` or `.pkg` extension) are eligible.
+Cellar and Caskroom content, installed packages, repositories and taps,
+configuration, `Cask/` reference links, formula source (`.rb`), extensionless
+downloads, in-flight `.incomplete` transfers, locks, directories and every
+unknown object are preserved. Planning requires exactly one verified Homebrew
+cache root; multiple distinct roots are rejected rather than merged. Homebrew
+must not be running: the executor re-probes for any `brew`/`brew.rb` process
+before removal and at each batch boundary once at least 250 ms of the run have
+elapsed, stops on activity or a failed probe, and never runs `brew cleanup`,
+`autoremove`, `upgrade`, `uninstall` or any other brew command. Removing a cask
+download leaves its `Cask/` reference dangling until Homebrew recreates or
+prunes it; macdiag preserves the reference and does not repair it.
+
 Cleanup reporting is compact by default and bounded on large inventories:
 `--verbose` prints every path, `--json` emits one machine-readable document for
 plans and applies, and every apply writes a durable, non-clobbering JSON
@@ -259,13 +281,15 @@ designed. This is enforced in code, not by a confirmation prompt.
 - `macdiag clean` performs read-only storage discovery, not legacy cleanup.
 - `clean --plan` without `--product`, `clean --proposals`, `clean --analyze` and
   `analyze` remain read-only.
-- `clean --plan --product pip|chrome|vscode` writes a bounded, expiring,
+- `clean --plan --product pip|chrome|vscode|homebrew` writes a bounded,
+  expiring,
   digest-protected plan and deletes nothing.
 - `clean --apply <plan-id> --confirm <plan-id>` is the only mutation path. It
   revalidates digest, expiry, cache boundary, target identities, hardlinks,
   symlinks, transient markers and concurrent activity before removing verified
   cache files. For Chrome and VS Code it also refuses while any browser or
-  editor process exists. Every attempt writes a durable execution report.
+  editor process exists; for Homebrew while any brew process exists. Every
+  attempt writes a durable execution report.
 - `analyze --deep` is unchanged.
 - `--safe`, `--dev`, `--aggressive`, `--all`, `--docker`, `--ollama`,
   `--chrome`, `--brew`, `--xcode`, `--system`, `--yes` and `--dry-run` return

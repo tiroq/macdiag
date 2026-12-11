@@ -27,6 +27,11 @@ var scanVSCodeForPlan = func(ctx context.Context) native.VSCodeReport {
 	return native.NewVSCodeAdapter(native.VSCodeOptions{}).Scan(ctx)
 }
 
+// scanHomebrewForPlan is the Homebrew planning scan seam; tests replace it.
+var scanHomebrewForPlan = func(ctx context.Context) native.Report {
+	return native.NewHomebrewAdapter(native.Options{}).Scan(ctx)
+}
+
 // runCleanupPlan scans one product, builds a bounded plan and persists it.
 // Discovery and planning never delete files. A verified inventory with no
 // removable file is a no-op: no plan is saved and no Apply command is offered.
@@ -62,6 +67,17 @@ var runCleanupPlan = func(cmd *cobra.Command, f cleanFlags) error {
 		built, err := plan.BuildVSCode(time.Now(), report, plan.DefaultTTL)
 		if errors.Is(err, plan.ErrNoEligibleTargets) {
 			printVSCodeNoEligibleTargets(cmd, f, report)
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		p = built
+	case native.HomebrewAdapterID:
+		report := scanHomebrewForPlan(ctx)
+		built, err := plan.BuildHomebrew(time.Now(), report, plan.DefaultTTL)
+		if errors.Is(err, plan.ErrNoEligibleTargets) {
+			printHomebrewNoEligibleTargets(cmd, f, report)
 			return nil
 		}
 		if err != nil {
@@ -198,6 +214,45 @@ func printVSCodeNoEligibleTargets(cmd *cobra.Command, f cleanFlags, report nativ
 		fmt.Fprintf(out, "  %s state=%s targets=%d allocated=%d\n", cache.Name, cache.State, cache.Targets, cache.Allocated)
 	}
 	fmt.Fprintf(out, "Targets: 0; blocked: %d; unknown: %d\n", len(report.Blocked), len(report.UnknownObjects))
+	printUnknownObjects(out, f.Verbose, report.UnknownObjects)
+	fmt.Fprintln(out, "No cleanup plan was saved and no Apply command is available for an empty plan.")
+}
+
+// printHomebrewNoEligibleTargets reports a complete Homebrew inventory with
+// nothing removable.
+func printHomebrewNoEligibleTargets(cmd *cobra.Command, f cleanFlags, report native.Report) {
+	out := cmd.OutOrStdout()
+	root := ""
+	active := false
+	blocked := 0
+	if report.Inventory != nil {
+		root = report.Inventory.CanonicalRoot
+		active = report.Inventory.ActiveTransactions
+		blocked = len(report.Inventory.Blocked)
+	}
+	if f.JSON {
+		_ = encodeJSON(out, struct {
+			Status             string       `json:"status"`
+			State              native.State `json:"state"`
+			CacheRoot          string       `json:"cache_root"`
+			Installations      int          `json:"installations"`
+			Targets            int          `json:"targets"`
+			Blocked            int          `json:"blocked"`
+			Unknown            int          `json:"unknown_objects"`
+			ActiveTransactions bool         `json:"active_transactions"`
+			PlanSaved          bool         `json:"plan_saved"`
+		}{
+			Status: "no_eligible_targets", State: report.State, CacheRoot: root,
+			Installations: len(report.Installations), Blocked: blocked,
+			Unknown: len(report.UnknownObjects), ActiveTransactions: active, PlanSaved: false,
+		})
+		return
+	}
+	fmt.Fprintln(out, "Status: no_eligible_targets")
+	fmt.Fprintf(out, "Adapter: %s v%s state=%s\n", report.AdapterID, report.AdapterVersion, report.State)
+	fmt.Fprintf(out, "Cache root: %s\n", root)
+	fmt.Fprintf(out, "Installations: %d; targets: 0; blocked: %d; unknown: %d; active transactions: %t\n",
+		len(report.Installations), blocked, len(report.UnknownObjects), active)
 	printUnknownObjects(out, f.Verbose, report.UnknownObjects)
 	fmt.Fprintln(out, "No cleanup plan was saved and no Apply command is available for an empty plan.")
 }

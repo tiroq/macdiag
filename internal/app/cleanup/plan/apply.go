@@ -594,3 +594,16 @@ func verifyVSCodeRoot(ctx context.Context, canonical string) (bool, error) {
 	}
 	return root == canonical, nil
 }
+
+func verifyHomebrewRoot(ctx context.Context, canonical string) (bool, error) {
+	roots, err := native.VerifiedHomebrewCacheRoots(ctx)
+	if err != nil {
+		return false, err
+	}
+	for _, root := range roots {
+		if root == canonical {
+			return true, nil
+		}
+	}
+	return false, nil
+}
